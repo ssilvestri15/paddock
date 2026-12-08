@@ -1,6 +1,7 @@
 #ifndef Q4E_GPU_H
 #define Q4E_GPU_H
 
+#include <stdio.h>
 #include "model.h"
 
 #ifdef __cplusplus
@@ -35,6 +36,9 @@ q4e_gpu *q4e_gpu_new(const q4e_model *m, uint32_t ctx_cap);
 void q4e_gpu_free(q4e_gpu *g);
 void q4e_gpu_reset(q4e_gpu *g);                 /* clears recurrent state and caches */
 uint64_t q4e_gpu_vram_bytes(const q4e_gpu *g);
+/* Sequence state (recurrent states, first pos rows of the caches): size, and save to / load from a file. */
+uint64_t q4e_gpu_state_bytes(q4e_gpu *g, uint32_t pos);
+int q4e_gpu_state_io(q4e_gpu *g, uint32_t pos, FILE *f, int save);
 
 /* ---- step mode ---- */
 /* Starts a token: embeds `token`; `ple_emb` is the n-gram embedding (n_embd floats). */

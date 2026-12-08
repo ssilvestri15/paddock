@@ -1429,12 +1429,81 @@ extern "C" void q4e_gpu_reset(q4e_gpu *g) {
     CK(cudaStreamSynchronize(g->st));
 }
 
+/* ---- sequence state: save / restore ----
+ * Everything that depends on the tokens fed so far: the recurrent state and convolution history of the linear
+ * layers, the first `pos` rows of the attention and indexer caches (position-major; the indexer's block keys
+ * one row per idx_ratio positions) and the PLE convolution history. Written and read in this fixed order. */
+static int state_spans(q4e_gpu *g, uint32_t pos, void **ptr, size_t *len, int max) {
+    const q4e_config *c = &g->c;
+    const uint32_t conv_dim = (2 * c->lin_k_heads + c->lin_v_heads) * c->lin_head_dim;
+    int n = 0;
+#define SPAN(p_, n_) do { if (n >= max) return -1; ptr[n] = (void *)(p_); len[n] = (size_t)(n_); n++; } while (0)
+    const uint32_t n_up = g->mtp ? c->n_trunk + 1 : c->n_trunk;
+    for (uint32_t il = 0; il < n_up; il++) {
+        dlayer *d = &g->L[il];
+        if (d->lin_state) {
+            SPAN(d->lin_state, (size_t)c->lin_v_heads * c->lin_head_dim * c->lin_head_dim * sizeof(float));
+            SPAN(d->lin_hist, (size_t)(c->lin_conv - 1) * conv_dim * sizeof(float));
+        }
+        if (d->kc) {
+            SPAN(d->kc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(float));
+            SPAN(d->vc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(float));
+            SPAN(d->ik, (size_t)pos * c->idx_head_dim * sizeof(float));
+            SPAN(d->bk, (size_t)(pos / c->idx_ratio + 1) * c->idx_head_dim * sizeof(float));
+        }
+    }
+    SPAN(g->ple_hist, (size_t)(c->ple_conv - 1) * c->ple_ngram * c->n_embd * c->n_hc * sizeof(float));
+#undef SPAN
+    return n;
+}
+
+extern "C" uint64_t q4e_gpu_state_bytes(q4e_gpu *g, uint32_t pos) {
+    void *p[4 * Q4E_MAX_LAYERS + 8]; size_t l[4 * Q4E_MAX_LAYERS + 8];
+    const int n = state_spans(g, pos, p, l, 4 * Q4E_MAX_LAYERS + 8);
+    uint64_t t = 0;
+    for (int i = 0; i < n; i++) t += l[i];
+    return t;
+}
+
+/* save != 0: device -> file; otherwise file -> device. Returns 0, or -1 on an I/O error. */
+extern "C" int q4e_gpu_state_io(q4e_gpu *g, uint32_t pos, FILE *f, int save) {
+    if (pos > g->cap) return -1;
+    void *p[4 * Q4E_MAX_LAYERS + 8]; size_t l[4 * Q4E_MAX_LAYERS + 8];
+    const int n = state_spans(g, pos, p, l, 4 * Q4E_MAX_LAYERS + 8);
+    if (n < 0) return -1;
+    const size_t CH = (size_t)32 << 20;
+    uint8_t *buf = NULL;
+    if (cudaHostAlloc((void **)&buf, CH, cudaHostAllocDefault) != cudaSuccess) return -1;
+    int rc = 0;
+    CK(cudaStreamSynchronize(g->st));
+    for (int i = 0; i < n && !rc; i++) {
+        for (size_t o = 0; o < l[i] && !rc; o += CH) {
+            const size_t k = l[i] - o < CH ? l[i] - o : CH;
+            uint8_t *dev = (uint8_t *)p[i] + o;
+            if (save) {
+                CK(cudaMemcpyAsync(buf, dev, k, cudaMemcpyDeviceToHost, g->st));
+                CK(cudaStreamSynchronize(g->st));
+                if (fwrite(buf, 1, k, f) != k) rc = -1;
+            } else {
+                if (fread(buf, 1, k, f) != k) { rc = -1; break; }
+                CK(cudaMemcpyAsync(dev, buf, k, cudaMemcpyHostToDevice, g->st));
+                CK(cudaStreamSynchronize(g->st));
+            }
+        }
+    }
+    cudaFreeHost(buf);
+    return rc;
+}
+
 extern "C" void q4e_gpu_free(q4e_gpu *g) {
     if (!g) return;
-    /* process exit releases device memory; free host-mapped areas explicitly */
-    cudaFreeHost(g->xh); cudaFreeHost(g->inh); cudaFreeHost(g->outh);
+    /* The weights, caches and scratch buffers are many separate device allocations: there is one engine per
+     * process, so a device reset releases all of them (and the pinned host areas) at once. Needed when a
+     * server reloads the engine, for example to switch overlay; at process exit it changes nothing. */
+    cudaDeviceSynchronize();
     if (g->graph_ready) { cudaGraphExecDestroy(g->graph); cudaGraphExecDestroy(g->graph_nohead); }
     cudaStreamDestroy(g->st);
+    cudaDeviceReset();
     free(g);
 }
 

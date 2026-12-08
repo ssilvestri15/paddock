@@ -15,6 +15,8 @@ API void *q4e_api_new(const char *path, uint32_t ctx, int threads, const char *e
 }
 API void q4e_api_free(void *e) { q4e_engine_free((q4e_engine *)e); }
 API void q4e_api_reset(void *e) { q4e_engine_reset((q4e_engine *)e); }
+API int64_t q4e_api_state_save(void *e, const char *path) { return q4e_engine_state_save((q4e_engine *)e, path); }
+API int64_t q4e_api_state_load(void *e, const char *path) { return q4e_engine_state_load((q4e_engine *)e, path); }
 API uint32_t q4e_api_pos(void *e) { return q4e_engine_pos((q4e_engine *)e); }
 API uint32_t q4e_api_n_vocab(void *e) { return q4e_engine_model((q4e_engine *)e)->c.n_vocab; }
 /* Feeds token at the current position; returns the sampled next token (and its probability). */

@@ -4,6 +4,10 @@
  * splits follow llama.cpp's converter, as bound by ds4 (MIT). */
 #include "model.h"
 #include "util.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 static q4e_mat mat_of(const gg_tensor *t) {
     q4e_mat w;
@@ -43,10 +47,18 @@ void q4e_model_load(q4e_model *m, const char *path) {
     memset(m, 0, sizeof(*m));
     gg_open(&m->gg, path);
     {   /* Q4E_OVERRIDE: GGUF(s) with replacement tensors, separated by ';' (uncensored variants and the like) */
-        const char *ov = getenv("Q4E_OVERRIDE");
+        /* read from the process environment, not the C runtime's copy: a host (the Python server) may change
+         * it between two engine loads, for example to switch between the normal and the uncensored variant */
+        char buf[2048];
+        const char *ov = NULL;
+#ifdef _WIN32
+        const DWORD n = GetEnvironmentVariableA("Q4E_OVERRIDE", buf, sizeof buf);
+        if (n > 0 && n < sizeof buf) ov = buf;
+#else
+        ov = getenv("Q4E_OVERRIDE");
+        if (ov) { snprintf(buf, sizeof buf, "%s", ov); ov = buf; }
+#endif
         if (ov && *ov) {
-            char buf[2048];
-            snprintf(buf, sizeof buf, "%s", ov);
             for (char *t = strtok(buf, ";"); t; t = strtok(NULL, ";")) {
                 const int n = gg_overlay(&m->gg, t);
                 fprintf(stderr, "q4e: %d tensors replaced from %s\n", n, t);

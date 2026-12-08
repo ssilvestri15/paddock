@@ -33,6 +33,7 @@ struct q4e_engine {
     int verbose;
     int null_experts;
     int private_experts;     /* experts point into private memory loaded by warm_experts */
+    void *expert_buf[3 * Q4E_MAX_LAYERS];   /* those buffers, released by q4e_engine_free */
     uint8_t *on_gpu;         /* [n_trunk][n_expert]: expert served from VRAM */
     uint32_t *route_counts;  /* Q4E_ROUTE_STATS=file: per layer x expert routing counts, accumulated into the file */
     /* MTP */
@@ -145,6 +146,7 @@ static void warm_experts(q4e_engine *e) {
             for (int k = 0; k < 3; k++) {
                 const int ti = (int)il * 3 + k;
                 ms[k]->data = j.buf[ti] + (j.foff[ti] & 4095);
+                e->expert_buf[ti] = j.buf[ti];
             }
             e->w[il].gate = e->m.layer[il].gate_exps;
             e->w[il].up = e->m.layer[il].up_exps;
@@ -250,12 +252,63 @@ void q4e_engine_free(q4e_engine *e) {
     q4e_moe_scratch_free(e->ms);
     q4e_pool_destroy(e->pool);
     q4e_gpu_free(e->gpu);
+#ifdef _WIN32
+    for (int i = 0; i < 3 * Q4E_MAX_LAYERS; i++) if (e->expert_buf[i]) VirtualFree(e->expert_buf[i], 0, MEM_RELEASE);
+#endif
     q4e_model_free(&e->m);
     free(e);
 }
 
 const q4e_model *q4e_engine_model(const q4e_engine *e) { return &e->m; }
 uint32_t q4e_engine_pos(const q4e_engine *e) { return e->pos; }
+
+/* ---- sequence state on disk: lets a server switch between conversations without re-reading them ---- */
+typedef struct {
+    char magic[4];
+    uint32_t version, pos, n_trunk, n_embd, n_expert, mtp, idx_ratio;
+    int32_t ple_prev[4];
+    uint64_t bytes;
+} q4e_state_hdr;
+
+int64_t q4e_engine_state_save(q4e_engine *e, const char *path) {
+    if (e->pos == 0) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    q4e_state_hdr h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, "Q4ST", 4);
+    h.version = 1; h.pos = e->pos; h.n_trunk = e->m.c.n_trunk; h.n_embd = e->m.c.n_embd;
+    h.n_expert = e->m.c.n_expert; h.mtp = (uint32_t)e->mtp; h.idx_ratio = e->m.c.idx_ratio;
+    memcpy(h.ple_prev, e->ple_prev, sizeof h.ple_prev);
+    h.bytes = q4e_gpu_state_bytes(e->gpu, e->pos);
+    int rc = fwrite(&h, sizeof h, 1, f) == 1 ? q4e_gpu_state_io(e->gpu, e->pos, f, 1) : -1;
+    if (fclose(f) != 0) rc = -1;
+    if (rc) { remove(path); return -1; }
+    return (int64_t)(sizeof h + h.bytes);
+}
+
+/* Returns the restored position, or -1 (the engine is then reset: the caller must re-feed its tokens). */
+int64_t q4e_engine_state_load(q4e_engine *e, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    q4e_state_hdr h;
+    int ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "Q4ST", 4) && h.version == 1 &&
+             h.n_trunk == e->m.c.n_trunk && h.n_embd == e->m.c.n_embd && h.n_expert == e->m.c.n_expert &&
+             h.mtp == (uint32_t)e->mtp && h.idx_ratio == e->m.c.idx_ratio && h.pos > 0 && h.pos < e->cap &&
+             h.bytes == q4e_gpu_state_bytes(e->gpu, h.pos);
+    if (ok) {
+        q4e_engine_reset(e);
+        ok = q4e_gpu_state_io(e->gpu, h.pos, f, 0) == 0;
+    }
+    fclose(f);
+    if (!ok) { q4e_engine_reset(e); return -1; }
+    e->pos = h.pos;
+    memcpy(e->ple_prev, h.ple_prev, sizeof e->ple_prev);
+    e->have_draft = e->rsaved_ok = 0;
+    return h.pos;
+}
 
 void q4e_engine_reset(q4e_engine *e) {
     q4e_gpu_reset(e->gpu);

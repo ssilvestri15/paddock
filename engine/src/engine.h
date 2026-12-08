@@ -47,6 +47,10 @@ void q4e_engine_free(q4e_engine *e);
 const q4e_model *q4e_engine_model(const q4e_engine *e);
 void q4e_engine_reset(q4e_engine *e);        /* new sequence at position 0 */
 uint32_t q4e_engine_pos(const q4e_engine *e);
+/* Sequence state to/from a file (recurrent states and the used part of the caches); load returns the
+ * restored position or -1. Lets a host switch between conversations without feeding them again. */
+int64_t q4e_engine_state_save(q4e_engine *e, const char *path);
+int64_t q4e_engine_state_load(q4e_engine *e, const char *path);
 /* Feeds `token` at the current position and returns the sampled next token.
  * logits (n_vocab floats) is filled when non-NULL. With s, logits and prob all NULL the token is
  * a prompt token: the output head is skipped and -1 is returned. */
