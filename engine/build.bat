@@ -17,4 +17,6 @@ cl %CF% tools\q4gpu.c %CORE% %CPU% src\ref.c bin\gpu.obj /Fobin\ /Febin\q4gpu.ex
 cl %CF% tools\q4run.c %CORE% %CPU% src\ref.c src\ngram.c src\engine.c bin\gpu.obj /Fobin\ /Febin\q4run.exe %CUDALIB% || exit /b 1
 cl %CF% tools\q4ngram.c %CORE% src\ngram.c /Fobin\ /Febin\q4ngram.exe || exit /b 1
 cl %CF% /LD src\q4e_api.c %CORE% %CPU% src\ref.c src\ngram.c src\engine.c bin\gpu.obj /Fobin\ /Febin\q4e.dll %CUDALIB% || exit /b 1
+rc /nologo /fo bin\paddock.res tools\paddock.rc || exit /b 1
+cl /nologo /O2 /W3 /MT /D_CRT_SECURE_NO_WARNINGS tools\paddock.c bin\paddock.res /Fobin\ /Febin\paddock.exe /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo built

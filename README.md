@@ -105,6 +105,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   -d '{"messages":[{"role":"user","content":"Hello!"}],"max_tokens":200}'
 ```
 
+Or double-click **`engine/bin/paddock.exe`** (built by `build.bat`). It starts the engine and the server in the background, shows a loading window, and then opens the GUI in its own window (Microsoft Edge in app mode, with no browser bars). Closing that window stops the engine. The settings are in `paddock.ini` next to the exe, written on the first run: `model` (asked with a file dialog if missing), `python`, `port`, `workspace` (default `%USERPROFILE%\paddock`), `args` (extra server options) and `browser`. The server log goes to `~/.paddock/server.log`.
+
 Server options:
 
 | Option | Effect |
