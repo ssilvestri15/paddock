@@ -61,7 +61,7 @@
   </section>
 
   <section>
-    <h2>Memory: where the 2 GB went</h2>
+    <h2>Video memory: from 6.6 to 4.7 GB</h2>
     <div class="cards">
       <div class="card"><div class="ico">16</div><h3>KV cache in fp16</h3><p>The attention cache is stored in half precision: half the memory of float32, with no measurable change in the output.</p></div>
       <div class="card"><div class="ico">V</div><h3>KV mapped on demand</h3><p>The full 32k context is reserved as address space with CUDA virtual memory, and physical memory is mapped in 2 MB pieces as the chat grows. A short chat uses little; a new chat gives the memory back.</p></div>
