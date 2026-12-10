@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paddock · Benchmarks</title>
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav>
+  <a class="brand" href="index.html"><img src="favicon.png" alt="">paddock</a>
+  <a class="tab" href="index.html">Overview</a>
+  <a class="tab" href="tech.html">How it works</a>
+  <a class="tab on" href="bench.html">Benchmarks</a>
+  <a class="gh" href="https://github.com/ssilvestri15/paddock">GitHub</a>
+</nav>
+<main>
+  <div class="hero">
+    <span class="pill"><i></i>Same laptop · same model file · same day</span>
+    <h1>paddock and llama.cpp,<br><em>side by side</em></h1>
+    <p class="lead">paddock writes about twice as fast as llama.cpp at the same video memory, and still faster when llama.cpp fills the whole card. llama.cpp reads long prompts 2–3× faster. These are the measurements, with the bad news included.</p>
+  </div>
+
+  <section>
+    <h2>Test setup</h2>
+    <div class="cards">
+      <div class="card"><h3>Machine</h3><p>RTX 4060 Laptop, 8 GB, held at 44 W. Core Ultra 9 185H. 32 GB of RAM. Windows 11.</p></div>
+      <div class="card"><h3>Model</h3><p>Qwen4-35B-A3B, Unsloth UD-IQ4_XS GGUF, the same file for both engines. No uncensored overlay.</p></div>
+      <div class="card"><h3>llama.cpp</h3><p>Release b13146, official CUDA build. <code>llama-bench -ngl 99 -fa on -p 512,2048 -n 128</code>, varying <code>-ncmoe</code>: how many layers keep their experts on the CPU.</p></div>
+      <div class="card"><h3>paddock</h3><p>Default settings: 1,100 experts on the GPU. Same tests as llama-bench with <code>engine/bench/vram/llamacmp.py</code>: one warm-up, then three runs.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Writing speed</h2>
+    <p class="sub">Tokens generated per second (tg128). Higher is better.</p>
+    <div class="chart">
+      <div class="bars">
+        <div class="bar p"><span class="lbl">paddock · 4.6 GB</span><span class="trk"><i style="width:88.8%"></i></span><span class="val">44.4</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 4.9 GB</span><span class="trk"><i style="width:46.4%"></i></span><span class="val">23.2</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 6.2 GB</span><span class="trk"><i style="width:45.6%"></i></span><span class="val">22.8</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.4 GB</span><span class="trk"><i style="width:66.8%"></i></span><span class="val">33.4</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.8 GB</span><span class="trk"><i style="width:58.2%"></i></span><span class="val">29.1</span></div>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:14px">In a long chat paddock settles at 48.7 tok/s, because more of the experts it needs are already on the card. Above 7.4 GB llama.cpp gets slower again: the card runs out of room for its own work buffers.</p>
+  </section>
+
+  <section>
+    <h2>Reading speed</h2>
+    <p class="sub">Prompt tokens processed per second. Higher is better. Here llama.cpp wins clearly.</p>
+    <div class="chart">
+      <h3>512-token prompt</h3>
+      <div class="bars">
+        <div class="bar p"><span class="lbl">paddock · 4.6 GB</span><span class="trk"><i style="width:37.2%"></i></span><span class="val">186</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 4.9 GB</span><span class="trk"><i style="width:63%"></i></span><span class="val">315</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 6.2 GB</span><span class="trk"><i style="width:63%"></i></span><span class="val">315</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.4 GB</span><span class="trk"><i style="width:78.6%"></i></span><span class="val">393</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.8 GB</span><span class="trk"><i style="width:83.2%"></i></span><span class="val">416</span></div>
+      </div>
+    </div>
+    <div class="chart">
+      <h3>2,048-token prompt</h3>
+      <div class="bars">
+        <div class="bar p"><span class="lbl">paddock · 4.6 GB</span><span class="trk"><i style="width:29.8%"></i></span><span class="val">149</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 4.9 GB</span><span class="trk"><i style="width:76.4%"></i></span><span class="val">382</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 6.2 GB</span><span class="trk"><i style="width:68.4%"></i></span><span class="val">342</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.4 GB</span><span class="trk"><i style="width:98.8%"></i></span><span class="val">494</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp · 7.8 GB</span><span class="trk"><i style="width:90.8%"></i></span><span class="val">454</span></div>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:14px">Why: while reading, paddock still computes most experts on the processor. llama.cpp copies them to the card in big batches and uses the card for everything. That is the next thing to fix.</p>
+  </section>
+
+  <section>
+    <h2>Video memory</h2>
+    <p class="sub">Peak use during the tests, out of 8,188 MiB. Lower leaves more room for other programs and longer chats.</p>
+    <div class="chart">
+      <div class="bars">
+        <div class="bar p"><span class="lbl">paddock</span><span class="trk"><i style="width:56.8%"></i></span><span class="val">4,647</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp ncmoe 35</span><span class="trk"><i style="width:60.3%"></i></span><span class="val">4,935</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp ncmoe 32</span><span class="trk"><i style="width:75.5%"></i></span><span class="val">6,183</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp ncmoe 29</span><span class="trk"><i style="width:90.7%"></i></span><span class="val">7,427</span></div>
+        <div class="bar l"><span class="lbl">llama.cpp ncmoe 28</span><span class="trk"><i style="width:95.8%"></i></span><span class="val">7,841</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>All the numbers</h2>
+    <div class="tbl wrap">
+      <table>
+        <tr><th>Engine</th><th class="n">Video memory</th><th class="n">pp512</th><th class="n">pp2048</th><th class="n">tg128</th></tr>
+        <tr><td>paddock, 1,100 experts</td><td class="n win">4,647 MiB</td><td class="n">186 ± 27</td><td class="n">149 ± 15</td><td class="n win">44.4 ± 4.5</td></tr>
+        <tr><td>llama.cpp, ncmoe 35</td><td class="n">4,935 MiB</td><td class="n">315 ± 52</td><td class="n">382 ± 40</td><td class="n">23.2 ± 1.3</td></tr>
+        <tr><td>llama.cpp, ncmoe 32</td><td class="n">6,183 MiB</td><td class="n">315 ± 59</td><td class="n">342 ± 9</td><td class="n">22.8 ± 2.4</td></tr>
+        <tr><td>llama.cpp, ncmoe 29</td><td class="n">7,427 MiB</td><td class="n">393 ± 26</td><td class="n win">494 ± 13</td><td class="n">33.4 ± 0.2</td></tr>
+        <tr><td>llama.cpp, ncmoe 28</td><td class="n">7,841 MiB</td><td class="n win">416 ± 34</td><td class="n">454 ± 32</td><td class="n">29.1 ± 0.6</td></tr>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:14px">With ncmoe 26 or lower llama.cpp no longer fits in 8 GB and slows to a crawl, so those runs are left out.</p>
+  </section>
+
+  <section>
+    <h2>A real request, through each server</h2>
+    <p class="sub">The same chat request (write a quicksort in C and explain it, 256 tokens) sent three times to each server's OpenAI-compatible API, with a 32k context. Time includes reading the prompt.</p>
+    <div class="tbl wrap">
+      <table>
+        <tr><th>Server</th><th class="n">Video memory</th><th class="n">1st request</th><th class="n">2nd and 3rd</th></tr>
+        <tr><td>paddock</td><td class="n win">≈ 4.7 GB</td><td class="n">36 tok/s</td><td class="n win">44–45 tok/s</td></tr>
+        <tr><td>llama-server, ncmoe 30</td><td class="n">7.6 GB</td><td class="n">11 tok/s</td><td class="n">34–35 tok/s</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>paddock, before and after this release</h2>
+    <div class="tbl wrap">
+      <table>
+        <tr><th></th><th class="n">Before</th><th class="n">Now</th></tr>
+        <tr><td>Reading, 512 tokens</td><td class="n">96 tok/s</td><td class="n win">186 tok/s</td></tr>
+        <tr><td>Reading, 2,048 tokens</td><td class="n">97 tok/s</td><td class="n win">149 tok/s</td></tr>
+        <tr><td>Reading, 8,192 tokens</td><td class="n">64 tok/s</td><td class="n win">159 tok/s</td></tr>
+        <tr><td>Writing, steady state</td><td class="n">47.7 tok/s</td><td class="n win">48.7 tok/s</td></tr>
+        <tr><td>Peak video memory</td><td class="n">6,657 MB</td><td class="n win">4,647 MB</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Did the answers change?</h2>
+    <p class="sub">Faster is useless if the model gets worse. Every change was compared with the previous engine by KL divergence over the next-token probabilities, against the noise the engine has with itself from run to run.</p>
+    <div class="tbl wrap">
+      <table>
+        <tr><th>Change</th><th class="n">KL vs old engine</th><th class="n">Run-to-run noise</th><th class="n">Same top token</th></tr>
+        <tr><td>Tensor-core prompt reading</td><td class="n">0.012</td><td class="n">0.011</td><td class="n">31 / 32</td></tr>
+        <tr><td>Routers in fp16</td><td class="n">0.013</td><td class="n">0.016</td><td class="n">48 / 48</td></tr>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:14px">Both differences are as large as the noise, so they cannot be told apart from it.</p>
+  </section>
+
+  <section>
+    <h2>Try it yourself</h2>
+    <div class="note">llama.cpp: <code>llama-bench -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -ngl 99 -fa on -ncmoe 35 -p 512,2048 -n 128</code><br>
+    paddock: <code>python engine/bench/vram/llamacmp.py</code></div>
+  </section>
+</main>
+<footer>paddock · open source on <a href="https://github.com/ssilvestri15/paddock">GitHub</a></footer>
+</body>
+</html>

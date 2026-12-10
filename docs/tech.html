@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paddock · How it works</title>
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav>
+  <a class="brand" href="index.html"><img src="favicon.png" alt="">paddock</a>
+  <a class="tab" href="index.html">Overview</a>
+  <a class="tab on" href="tech.html">How it works</a>
+  <a class="tab" href="bench.html">Benchmarks</a>
+  <a class="gh" href="https://github.com/ssilvestri15/paddock">GitHub</a>
+</nav>
+<main>
+  <div class="hero">
+    <span class="pill"><i></i>Qwen4-35B-A3B · UD-IQ4_XS · 32k context</span>
+    <h1>How a 35B model fits in <em>4.7 GB of VRAM</em></h1>
+    <p class="lead">paddock is written from scratch in C and CUDA for one model and one kind of machine: a gaming laptop with an 8 GB GPU, a modern Intel CPU and 32 GB of RAM.</p>
+  </div>
+
+  <section>
+    <h2>The model, and why it can be split</h2>
+    <p class="sub">Qwen4-35B-A3B is a mixture of experts: 40 layers, each with 256 small "experts", of which only 8 are used for every token. So each token touches about 3 billion parameters out of 35. The parts every token needs go on the GPU; the experts are spread by how often they are used.</p>
+    <div class="flow">
+      <div class="node gpu"><b>GPU · 4.7 GB</b><span>attention, DeltaNet, router,<br>shared expert, 1,100 hot experts</span></div>
+      <span class="arrow">⇄</span>
+      <div class="node cpu"><b>CPU · AVX-VNNI</b><span>the other ~9,100 experts<br>from 32 GB of RAM</span></div>
+      <span class="arrow">⇄</span>
+      <div class="node ssd"><b>SSD</b><span>11 GB n-gram table<br>read a few rows per token</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Generation: one token at a time</h2>
+    <div class="cards">
+      <div class="card"><div class="ico">G</div><h3>The trunk runs as a CUDA graph</h3>
+        <p>Every token runs the same sequence of GPU kernels, recorded once as a CUDA graph and replayed, so there is almost no launch overhead. The matrix–vector kernels use int8 dot products (dp4a) on quantized activations.</p></div>
+      <div class="card"><div class="ico">⇄</div><h3>A handshake per layer, with no driver calls</h3>
+        <p>When the GPU reaches the experts of a layer, it writes the request into host-mapped memory and spins. CPU threads that are already spinning compute the experts and write the answer back. Round trip: microseconds, 40 times per token.</p></div>
+      <div class="card"><div class="ico">E</div><h3>Hot experts live in VRAM</h3>
+        <p>Routing statistics rank all 10,240 experts by use. The top 1,100 are copied to VRAM and computed by the GPU <i>while</i> the CPU works on the rest, so both sides are busy at the same time.</p></div>
+      <div class="card"><div class="ico">C</div><h3>CPU kernels for AVX-VNNI</h3>
+        <p>The Core Ultra 9 185H has no AVX-512, but it has AVX-VNNI. The IQ4_XS and Q4_K expert kernels decode the 4-bit weights and use the 256-bit VNNI dot products, two rows at a time, on P- and E-cores.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Reading the prompt: 256 tokens at a time</h2>
+    <div class="cards">
+      <div class="card"><div class="ico">T</div><h3>Tensor cores, in int8</h3>
+        <p>Prompts of 256 tokens or more are read in blocks of 256, split into two halves that overlap GPU and CPU work. The trunk matrices are multiplied on the tensor cores with <code>mma.sync</code> m16n8k16 int8: Q8_0, Q5_K and Q6_K weights are unpacked to int8 in shared memory with their scales, and the result is rescaled every 16 columns, so the arithmetic is the same as the one-token path, just reordered.</p></div>
+      <div class="card"><div class="ico">⊞</div><h3>Experts grouped on the CPU</h3>
+        <p>In a block of 128 tokens each expert is used by several tokens. The CPU groups the work by expert, so a slice of an expert's weights is read from RAM once and multiplied with all its tokens while it sits in cache. That made the CPU side 2× faster.</p></div>
+      <div class="card"><div class="ico">↻</div><h3>Recurrences in one kernel</h3>
+        <p>The DeltaNet layers, the causal convolution and the indexer keys depend on the previous token. Each runs as one kernel that loops over the 128 tokens of a half, keeping the state in registers.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Memory: where the 2 GB went</h2>
+    <div class="cards">
+      <div class="card"><div class="ico">16</div><h3>KV cache in fp16</h3><p>The attention cache is stored in half precision: half the memory of float32, with no measurable change in the output.</p></div>
+      <div class="card"><div class="ico">V</div><h3>KV mapped on demand</h3><p>The full 32k context is reserved as address space with CUDA virtual memory, and physical memory is mapped in 2 MB pieces as the chat grows. A short chat uses little; a new chat gives the memory back.</p></div>
+      <div class="card"><div class="ico">R</div><h3>A ring for the indexer</h3><p>The sparse-attention indexer only needs its last 4 raw keys, not all 32k: 176 MB become a few KB.</p></div>
+      <div class="card"><div class="ico">H</div><h3>Embeddings in host memory</h3><p>The 333 MB token embedding table stays in pinned RAM; the GPU reads one row per token over PCIe.</p></div>
+      <div class="card"><div class="ico">F</div><h3>fp16 routers</h3><p>The routers were float32 and read at every token. In fp16 they take half the memory and the routing does not change beyond noise.</p></div>
+      <div class="card"><div class="ico">#</div><h3>The right number of experts</h3><p>Alternating A/B runs found 1,100 hot experts as the smallest cache that keeps generation at the old speed; each 100 more cost about 170 MB.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Not re-reading the same prompt</h2>
+    <p class="sub">The engine state after a prompt can be saved to disk and restored. paddock saves a checkpoint right after the system prompt, so a new chat with the same system prompt, like a coding agent's 1,300-token preamble, starts in 0.4 s instead of 10 s, and gives the same first token as a cold run.</p>
+  </section>
+
+  <section>
+    <h2>How we checked the quality</h2>
+    <p class="sub">Every change was compared with the reference path on the same text: the full probability distribution of the next token (KL divergence), not just the generated words. All changes stay inside the engine's own numerical noise, which we measured by comparing two correct paths with each other.</p>
+    <div class="tbl wrap"><table>
+      <tr><th>Change</th><th class="n">KL vs reference</th><th class="n">Engine noise</th><th class="n">Top token equal</th></tr>
+      <tr><td>Tensor-core prefill (4,096-token code prompt)</td><td class="n">0.012</td><td class="n">0.011</td><td class="n">31 / 32</td></tr>
+      <tr><td>fp16 routers (3,000-token Italian text)</td><td class="n">0.013</td><td class="n">0.016</td><td class="n">48 / 48</td></tr>
+    </table></div>
+  </section>
+
+  <section>
+    <h2>Around the engine</h2>
+    <div class="cards">
+      <div class="card"><h3>Desktop app</h3><p>A native Windows window (WebView2) with chats, an agent that can use tools, voice input and a switch between the normal and an uncensored variant, applied as a small tensor overlay.</p></div>
+      <div class="card"><h3>OpenAI-compatible API</h3><p><code>/v1/chat/completions</code> on localhost, so tools like opencode can use it as a backend.</p></div>
+      <div class="card"><h3>Request queue and state cache</h3><p>Several chats share one engine: their states are saved and restored instead of re-read.</p></div>
+    </div>
+  </section>
+</main>
+<footer>paddock · built for an RTX 4060 Laptop, a Core Ultra 9 185H and 32 GB of RAM · <a href="bench.html">see the numbers</a></footer>
+</body>
+</html>

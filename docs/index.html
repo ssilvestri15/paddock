@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>paddock · a 35B model on a gaming laptop</title>
+<meta name="description" content="Qwen4-35B-A3B at 48 tokens per second on an RTX 4060 laptop, using 4.7 GB of VRAM.">
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav>
+  <a class="brand" href="index.html"><img src="favicon.png" alt="">paddock</a>
+  <a class="tab on" href="index.html">Overview</a>
+  <a class="tab" href="tech.html">How it works</a>
+  <a class="tab" href="bench.html">Benchmarks</a>
+  <a class="gh" href="https://github.com/ssilvestri15/paddock">GitHub</a>
+</nav>
+<main>
+  <div class="hero">
+    <span class="pill"><i></i>RTX 4060 Laptop · Core Ultra 9 185H · 32 GB RAM</span>
+    <h1>A 35-billion-parameter model,<br><em>on a gaming laptop</em></h1>
+    <p class="lead">paddock runs Qwen4-35B-A3B on an ordinary laptop with an 8 GB graphics card, about as fast as you can read, and leaves half of the graphics memory free.</p>
+    <div class="stats">
+      <div class="stat red"><b>48.7<small>tok/s</small></b><span>writing speed, steady state</span></div>
+      <div class="stat"><b>~180<small>tok/s</small></b><span>reading a prompt, 512 to 8k tokens</span></div>
+      <div class="stat"><b>4.7<small>GB</small></b><span>of the 8 GB of video memory used</span></div>
+      <div class="stat"><b>0.4<small>s</small></b><span>to start a chat with a known system prompt</span></div>
+    </div>
+    <div class="cta">
+      <a class="btn red" href="bench.html">See the benchmarks</a>
+      <a class="btn" href="tech.html">How it works</a>
+    </div>
+  </div>
+
+  <section>
+    <h2>What it looks like</h2>
+    <p class="sub">A desktop app with chats, an agent that can use tools on your computer, and an OpenAI-compatible API for other programs.</p>
+    <div class="shots">
+      <figure class="shot"><img src="shot-chat.png" alt="paddock chat window"><figcaption>A chat in plain mode. Under every answer: how long the prompt took and how fast the reply was written.</figcaption></figure>
+    </div>
+    <div class="shots two">
+      <figure class="shot"><img src="shot-agent.png" alt="paddock agent with tools"><figcaption>The agent fixing a bug: it reads the file, edits it and runs it. Every tool call is a card you can open.</figcaption></figure>
+      <figure class="shot narrow"><img src="shot-engine.png" alt="paddock engine panel"><figcaption>The engine panel: normal or uncensored model, and how much context to keep.</figcaption></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>The idea, in plain words</h2>
+    <div class="cards">
+      <div class="card"><div class="ico">1</div><h3>Only a small part works at a time</h3>
+        <p>The model has 35 billion parameters, but for each word it uses only about 3 billion: it picks 8 small "experts" out of 256 in every layer.</p></div>
+      <div class="card"><div class="ico">2</div><h3>Graphics card and processor share the job</h3>
+        <p>The parts used for every word live on the graphics card. The experts used most often join them; the others stay in the laptop's normal memory, where the processor computes them, in step with the card.</p></div>
+      <div class="card"><div class="ico">3</div><h3>Built for this one machine</h3>
+        <p>Instead of a general tool for every model, paddock is written for one model and one kind of laptop, down to the instructions of this processor and this graphics card.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What changed in the last version</h2>
+    <div class="cards">
+      <div class="card"><h3>2 GB less video memory</h3><p>From 6.6 GB to 4.7 GB, by storing the model's memory of the conversation more compactly and only as it is needed.</p></div>
+      <div class="card"><h3>Prompts read twice as fast</h3><p>Long prompts are read in blocks of 256 words, using the graphics card's tensor cores, the parts made for this kind of math.</p></div>
+      <div class="card"><h3>Same answers</h3><p>Every change was checked against the previous version word by word and probability by probability.</p></div>
+    </div>
+    <p class="muted" style="margin-top:22px">Is it faster than llama.cpp? At writing, yes, with less memory. At reading long prompts, no: llama.cpp is about 2–3× faster there. All the numbers are on the <a href="bench.html">benchmarks page</a>.</p>
+  </section>
+</main>
+<footer>paddock · open source on <a href="https://github.com/ssilvestri15/paddock">GitHub</a></footer>
+</body>
+</html>
