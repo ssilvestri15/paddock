@@ -603,3 +603,97 @@ In entrambi i casi è meglio rifare la calibrazione imatrix sul modello modifica
 **Conclusione**
 - Gli esperti di antirez non danno un vantaggio misurabile, quindi resta il default di unsloth.
 - Il vantaggio dichiarato del file di antirez viene dalle parti fisse in BF16, cioè l'originale. Su questa GPU andrebbero comunque ridotte a 8 bit.
+
+## 12. Dove si guadagna ancora: analisi del 10 dicembre 2026
+
+**Punto di partenza (misure di questa settimana)**
+
+| Misura | Valore |
+|---|---|
+| Generazione | 45-51 token/s, limitata dalla GPU (~17 ms di GPU per token) |
+| Prefill a 512 / 2.048 / 8.192 token | 96 / 97 / 64 token/s |
+| Dove va il tempo del prefill | ~70% esperti sulla CPU, il resto attesa della GPU (attenzione a lotti da 16) |
+| Esperti in VRAM durante il prefill | 24-31% delle scelte (in generazione ~45%) |
+| PCIe RAM→VRAM | 12,0 GB/s con memoria bloccata, 10,2 GB/s senza |
+| Cosa usa già il motore | AVX-VNNI sulla CPU, CUDA Graph, spin su memoria condivisa, IoRing per l'n-gram |
+| Cosa non usa | **i tensor core della GPU** (nessun kernel `mma`), la GPU integrata, l'NPU |
+
+**Riferimenti**
+- **ds4 (antirez):** kernel Qwen4 scritti per sm_89 (`ds4_qwen4_cuda.cuh`), tra cui `matrix_tc` sui tensor core e `gdn_scan` per DeltaNet; salvataggio delle sessioni su disco (`ds4_kvstore`).
+- **basalt:** solo Blackwell (NVFP4), quindi non gira qui. Le idee però sono indipendenti dalla GPU:
+  - prefill a blocchi di 8.192 token;
+  - esperti mancanti divisi tra CPU e bus: al bus vanno quelli con più righe, finché il tempo del bus non supera quello della CPU;
+  - cache esperti che si adatta (scambi con decadimento);
+  - punti di ripristino della conversazione in RAM e su disco;
+  - KV int8, bozze per ricerca nel prompt, blocco dei cicli nel ragionamento.
+- **Post su Reddit (RTX 5060 Mobile):** 1.182 token/s di prefill a 4K con lotti da 1.024 token, 64-79 token/s in generazione. La 5060 ha GDDR7 (più banda); il prefill invece dipende dal bus e dai tensor core, che anche la 4060 ha.
+
+### 12.1 Prefill a lotti grandi sui tensor core: il guadagno più grande (stima 6-10×)
+
+**Perché**
+- Con 1.024 token per blocco, ogni strato usa praticamente tutti i 256 esperti, in media ~32 righe ciascuno.
+- Il calcolo per riga dalla CPU diventa un prodotto matrice-matrice: è il lavoro per cui servono i tensor core.
+- Gli esperti da usare sono noti uno strato prima: si possono copiare in VRAM mentre la GPU calcola lo strato precedente.
+
+**Come, su misura per sm_89**
+1. **Esperti IQ4_XS in int8 sui tensor core.** I valori IQ4_XS sono una tabella di interi int8 con una scala ogni 32 pesi. Si decomprimono in int8 nella memoria condivisa e si moltiplicano con `mma.sync m16n8k32` int8, con le attivazioni quantizzate a int8 per riga.
+   - È la stessa aritmetica del percorso CPU con VNNI: i risultati restano confrontabili token per token.
+   - Su Ada l'int8 dà il doppio delle operazioni rispetto a fp16. Anche FP8 (e4m3) è supportato, ma l'int8 è esatto per questi pesi.
+2. **Copie in pipeline.** Due buffer da uno strato di esperti (~435 MB ciascuno), copiati con `cudaMemcpyAsync` su uno stream a parte, con eventi tra copia e calcolo.
+   - Lo spazio si prende dalla cache esperti (oggi 2,25 GB): per il prefill la cache conta poco, perché il bus porta comunque tutto.
+   - Si sfruttano i motori di copia della GPU, che lavorano in parallelo al calcolo.
+3. **Divisione CPU/bus alla basalt.** Gli esperti con poche righe li calcola la CPU (AVX-VNNI, 16 thread), quelli con molte righe passano dal bus. Si bilancia strato per strato, in modo che CPU e bus finiscano insieme.
+4. **Tronco a lotti grandi.** Proiezioni di attenzione e DeltaNet, testa e iper-connessioni diventano prodotti matrice-matrice sui tensor core. Servono anche:
+   - DeltaNet a blocchi in un solo kernel (sul modello di `gdn_scan` di ds4);
+   - attenzione causale su più righe (stile flash-attention, blocchi in memoria condivisa).
+5. **Controllo di correttezza.** Si confrontano i logit con il percorso attuale a lotti da 16 sugli stessi prompt. L'identità bit per bit non è possibile, perché cambia l'ordine delle somme; si misura lo scarto in nat.
+
+**Stima per blocco da 1.024 token**
+- Bus: ~15 GB di esperti fuori dalla VRAM a 12 GB/s fanno 1,25 s. Se la CPU si prende circa metà degli esperti (quelli con meno righe), scende a ~0,6 s.
+- Tensor core: ~3 miliardi di parametri attivi × 2 × 1.024 ≈ 6 TOP, qualche decimo di secondo.
+- Risultato: **600-1.000 token/s** contro i 64-97 di oggi. Il bus resta il limite, e blocchi più lunghi (2.048-4.096) lo spalmano su più token.
+- Un prompt da 21.800 token come quello di opencode passerebbe da ~284 s a circa 25-35 s.
+
+### 12.2 Generazione: da 45-51 a ~65-75 token/s
+
+La generazione è limitata dalla banda della VRAM (218 GB/s misurati). Senza ridurre i byte letti per token, servono più token per ogni lettura dei pesi.
+1. **MTP con verifica a lotti.** Oggi verificare 2 token costa 24,5 ms contro 17 ms per uno, e il guadagno si annulla. Con i kernel per token a lotti (`grid.y`), DeltaNet multi-token e gli esperti condivisi tra i due token, la verifica scende a ~19-20 ms.
+   - Con l'accettazione misurata (71-88%) il guadagno è **+40-50%**.
+2. **Bozze dal prompt** (come `suffix-draft` di basalt). Quando l'agente riscrive file o ripete comandi, le bozze si prendono dal testo già presente e si verificano con lo stesso meccanismo dell'MTP. Nel lavoro da agente, dove le modifiche ai file ripetono molto testo, il guadagno è grande; nelle risposte libere è nullo.
+3. **Meno byte nel tronco** (da valutare con la perplessità): le parti a 8 bit lette a ogni token, se passano a 6 bit, tolgono qualche ms per token. Va misurato, perché la qualità scende.
+4. **L2 da 32 MB:** con una finestra di accesso persistente (`cudaAccessPolicyWindow`), stati DeltaNet e vettori caldi restano nella cache L2. Guadagno piccolo, costo basso.
+
+### 12.3 Cose che non dipendono dai kernel
+
+1. **Stato salvato tra una chat e l'altra** (come `ds4_kvstore` e i punti di ripristino di basalt).
+   - Oggi il prefisso si riusa solo dentro la stessa conversazione.
+   - Con lo stato salvato su disco alla fine del prompt di sistema, e indicizzato con un hash dei token, ogni nuova chat e ogni richiesta di opencode partono già lette.
+   - Gli stati di Qwen4 sono piccoli, perché DeltaNet ha stato fisso e solo pochi strati hanno la KV: si salvano in pochi decimi di secondo sull'NVMe.
+2. **Blocco dei cicli nel ragionamento** (come `thinking-loop-tokens` di basalt). Se lo stesso pezzo di testo si ripete troppe volte, l'harness chiude il ragionamento e fa passare il modello ai fatti. È lo stesso meccanismo già messo per il ragionamento troppo lungo.
+3. **Cache esperti che si adatta** durante la generazione: scambi graduali secondo l'uso recente, con decadimento. Serve soprattutto quando cambia il tipo di lavoro (codice, italiano). La generazione però è limitata dalla GPU, quindi il guadagno atteso è piccolo.
+4. **KV in int8:** dimezza la memoria dell'attenzione e permette contesti più lunghi. Qui la KV è già piccola, quindi la priorità è bassa.
+
+### 12.4 Altro hardware della macchina: cosa serve e cosa no
+
+| Risorsa | Serve? | Perché |
+|---|---|---|
+| Tensor core int8/FP8 (Ada) | **Sì, il guadagno principale** | Oggi non usati: servono per il prefill a lotti grandi e per la verifica dell'MTP |
+| Motori di copia della GPU e stream | Sì | Copia degli esperti in parallelo al calcolo |
+| Memoria bloccata (`cudaHostRegister`) | Sì | 12,0 contro 10,2 GB/s. Va bloccato solo il buffer di passaggio, non tutti i 15 GB di esperti |
+| AVX-VNNI | Già usato | Resta per gli esperti con poche righe |
+| Large pages sulla RAM | Forse | Meno errori di TLB sugli esperti CPU. Richiede il privilegio "Blocco di pagine in memoria", che è un'impostazione di sicurezza: si fa solo se lo chiedi |
+| GPU integrata Arc | Forse, più avanti | Niente XMX, ma con DP4a calcola int8 qualche volta più veloce della CPU, leggendo la stessa RAM. Potrebbe prendere la parte CPU del prefill. È un progetto a sé (Level Zero o Vulkan) |
+| NPU di Meteor Lake | No | Pensata per reti piccole e statiche con OpenVINO: non adatta a un MoE con esperti scelti a ogni token |
+| NVENC/NVDEC (codec video) | No | Codificano video, non accelerano i prodotti di matrici |
+| Limite di potenza della GPU (oggi 44 W, fino a 65 W) | Non si tocca | Alzarlo aiuterebbe la generazione, ma è un'impostazione di risparmio energetico: la cambi tu, se vuoi |
+
+### 12.5 Ordine di lavoro proposto
+
+| Passo | Cosa | Guadagno atteso | Rischio |
+|---|---|---|---|
+| 1 | Stato salvato su disco tra le chat | Prompt di sistema e opencode quasi istantanei | Basso |
+| 2 | Kernel esperti IQ4_XS int8 sui tensor core, confrontato con la CPU | Base per tutto il resto | Medio |
+| 3 | Prefill a blocchi da 1.024: copia degli esperti in pipeline e divisione CPU/bus | 6-10× nel prefill | Medio-alto |
+| 4 | Tronco a lotti grandi: DeltaNet a blocchi, attenzione su più righe | Necessario per il passo 3 sopra i 2K token | Alto |
+| 5 | MTP con verifica a lotti, più bozze dal prompt | +40-50% in generazione | Medio |
+| 6 | Blocco dei cicli nel ragionamento (harness) | Meno passi sprecati | Basso |

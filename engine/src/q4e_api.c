@@ -47,3 +47,7 @@ API void q4e_api_stats(void *e, double *out) {
     out[5] = (double)st.experts; out[6] = (double)st.experts_gpu;
     out[7] = (double)st.spec_steps; out[8] = (double)st.spec_accepted;
 }
+/* Feeds a token and copies its logits (n_vocab floats): for tests that compare the distributions. */
+API void q4e_api_step_logits(void *e, int32_t token, float *logits) { q4e_engine_step((q4e_engine *)e, token, NULL, logits, NULL); }
+/* Feeds tokens without logits (all of them; no sampled token). */
+API void q4e_api_feed_all(void *e, const int32_t *tokens, int n) { if (n > 0) q4e_engine_feed((q4e_engine *)e, tokens, (uint32_t)n); }

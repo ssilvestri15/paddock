@@ -27,4 +27,12 @@ void q4e_moe_routed(q4e_pool *pool, q4e_moe_scratch *s, const q4e_moe_w *w,
 void q4e_moe_routed_multi(q4e_pool *pool, q4e_moe_scratch *s, const q4e_moe_w *w, int nt,
                           const float *const *x, const int32_t *const *ids_t, const float *const *wgt_t, const int *K_t, float *const *out);
 
+/* Many tokens in one pool run, grouped by expert (each expert's rows read once per call).
+ * x: nt rows of E floats (row stride ldx); ids/wgt: nt x K, an id < 0 is skipped (computed elsewhere);
+ * out: nt rows (stride ldo) = sum over the token's items of w * expert(x); zero for a token without items. */
+typedef struct q4e_moe_big q4e_moe_big;
+q4e_moe_big *q4e_moe_big_new(uint32_t E, uint32_t F, uint32_t max_tokens, uint32_t K);
+void q4e_moe_grouped(q4e_pool *pool, q4e_moe_big *s, const q4e_moe_w *w, int nt, const float *x, uint32_t ldx,
+                     const int32_t *ids, const float *wgt, int K, float *out, uint32_t ldo);
+
 #endif

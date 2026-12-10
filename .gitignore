@@ -15,6 +15,8 @@ engine/py/__pycache__/
 engine/py/q4tok_cache.json
 engine/py/q4tok_cache.json.meta
 *.log
+engine/bench/router/runs/
+engine/bench/**/__pycache__/
 
 # model weights never go in the repository
 *.gguf

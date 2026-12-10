@@ -11,12 +11,22 @@ The folder may hold other files (scripts, references) that the instructions poin
     # How to write the report
     ...
 
-The agent's system prompt lists name and description of each skill; the full text is loaded only when needed,
-with the skill tool (or by the user with /<name> in the message), as in Claude.
-Searched folders: <workspace>/.paddock/skills, ~/.paddock/skills, plus any given with --skills.
-A skill found earlier in that order hides one with the same name found later.
+Skills are used only on request: the user types /<name> in a message, and the full text of that skill goes
+into the context there, as the result of a skill call. The model gets no list of skills and no tool to load one
+by itself, so skills that are not used cost nothing.
+
+Which skills exist is said by a JSON file, ~/.paddock/skills.json, made the first time by looking in
+~/.paddock/skills and ~/.agents/skills (shared with other agents, as installed by `npx skills`):
+
+    {"folders": ["~/.paddock/skills", "~/.agents/skills"],
+     "skills": [{"name": "grilling", "description": "...", "path": "C:/Users/.../grilling/SKILL.md"}, ...]}
+
+Entries can be removed, renamed or added by hand; `python q4skills.py index` adds the skills found since in
+"folders" and drops those whose file is gone, keeping the rest as it is. The skills of a project
+(<workspace>/.paddock/skills) and folders given with --skills are read as they are, without the file; a name
+found earlier hides the same name found later (project, file, --skills).
 """
-import os, re
+import json, os, re, sys
 
 MAX_SKILL = 24000
 
@@ -39,30 +49,99 @@ def _front_matter(text):
     return meta, text[m.end():]
 
 
+INDEX = os.path.join(os.path.expanduser("~"), ".paddock", "skills.json")
+DEFAULT_FOLDERS = ["~/.paddock/skills", "~/.agents/skills"]
+
+
 def dirs(workspace, extra=()):
-    out = [os.path.join(workspace, ".paddock", "skills"), os.path.join(os.path.expanduser("~"), ".paddock", "skills")]
-    return [os.path.normpath(os.path.abspath(os.path.expanduser(d))) for d in out + list(extra)]
+    """Folders read directly (the project's and --skills); the others come from the index."""
+    out = [os.path.join(workspace, ".paddock", "skills")] + list(extra)
+    return [os.path.normpath(os.path.abspath(os.path.expanduser(d))) for d in out]
+
+
+def _entry(fp, folder_name):
+    try:
+        with open(fp, encoding="utf-8", errors="replace") as f:
+            meta, _ = _front_matter(f.read(8192))
+    except OSError:
+        return None
+    name = re.sub(r"[^\w-]", "-", (meta.get("name") or folder_name).strip().lower())
+    return {"name": name, "description": meta.get("description", "").strip()[:400],
+            "path": os.path.normpath(fp)} if name else None
+
+
+def scan(folder):
+    folder = os.path.normpath(os.path.abspath(os.path.expanduser(folder)))
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for e in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
+        fp = os.path.join(e.path, "SKILL.md")
+        if e.is_dir() and os.path.isfile(fp):
+            x = _entry(fp, e.name)
+            if x:
+                out.append(x)
+    return out
+
+
+def read_index(path=INDEX):
+    """The skills listed in the index file; the file is made on first use."""
+    if not os.path.isfile(path):
+        index(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for x in data.get("skills") or []:
+        if isinstance(x, dict) and x.get("name") and x.get("path"):
+            fp = os.path.expanduser(str(x["path"]))
+            if os.path.isdir(fp):
+                fp = os.path.join(fp, "SKILL.md")
+            if os.path.isfile(fp):
+                out.append({"name": re.sub(r"[^\w-]", "-", str(x["name"]).strip().lower()),
+                            "description": str(x.get("description", ""))[:400], "path": os.path.normpath(fp)})
+    return out
+
+
+def index(path=INDEX):
+    """Writes the index: the entries already there whose file still exists, plus the skills found since in its
+    folders. Returns (kept, added)."""
+    data = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+    folders = data.get("folders") or DEFAULT_FOLDERS
+    old = [x for x in data.get("skills") or [] if isinstance(x, dict) and x.get("path")]
+    kept = [x for x in old if os.path.exists(os.path.expanduser(str(x["path"])))]
+    paths = {os.path.normcase(os.path.normpath(os.path.expanduser(str(x["path"])))) for x in kept}
+    names = {x.get("name") for x in kept}
+    added = []
+    for d in folders:
+        for x in scan(d):
+            if os.path.normcase(x["path"]) not in paths and x["name"] not in names:
+                added.append(x)
+                names.add(x["name"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"folders": folders, "skills": kept + added}, f, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
+    return len(kept), len(added)
 
 
 def find(workspace, extra=()):
-    """name -> {"name", "description", "path", "dir"} for every skill found."""
+    """name -> {"name", "description", "path", "dir"}: the project's skills, then the index, then --skills."""
+    d = dirs(workspace, extra)
+    found = scan(d[0]) + read_index() + [x for f in d[1:] for x in scan(f)]
     skills = {}
-    for d in dirs(workspace, extra):
-        if not os.path.isdir(d):
-            continue
-        for e in sorted(os.scandir(d), key=lambda e: e.name.lower()):
-            fp = os.path.join(e.path, "SKILL.md")
-            if not e.is_dir() or not os.path.isfile(fp):
-                continue
-            try:
-                with open(fp, encoding="utf-8", errors="replace") as f:
-                    meta, _ = _front_matter(f.read(8192))
-            except OSError:
-                continue
-            name = re.sub(r"[^\w-]", "-", (meta.get("name") or e.name).strip().lower())
-            if name and name not in skills:
-                skills[name] = {"name": name, "description": meta.get("description", "").strip()[:400],
-                                "path": fp, "dir": e.path}
+    for x in found:
+        if x["name"] not in skills:
+            skills[x["name"]] = dict(x, dir=os.path.dirname(x["path"]))
     return skills
 
 
@@ -86,3 +165,11 @@ def load(skill):
         out += "\n\nOther files of the skill (read them with read, paths relative to its folder):\n" + \
                "\n".join("- " + f for f in sorted(files))
     return out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["index"]:
+        k, a = index()
+        print("%s: %d skill tenute, %d aggiunte" % (INDEX, k, a))
+    else:
+        print(__doc__)

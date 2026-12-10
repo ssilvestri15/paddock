@@ -25,6 +25,7 @@ struct q4e_engine {
     q4e_gpu *gpu;
     q4e_pool *pool;
     q4e_moe_scratch *ms;
+    q4e_moe_big *mbig;        /* big batches: CPU experts grouped by expert (allocated on first use) */
     q4e_ngram *ng;
     q4e_moe_w w[Q4E_MAX_LAYERS];
     uint32_t pos, cap;
@@ -207,7 +208,10 @@ q4e_engine *q4e_engine_new(const char *path, const q4e_engine_opts *o) {
             free(o2); free(key);
         }
         e->on_gpu = q4e_calloc(n, 1);
-        const uint32_t ns = q4e_gpu_expert_cache(e->gpu, order, n, (uint64_t)(o->vram_reserve_mb ? o->vram_reserve_mb : 640) << 20);
+        uint32_t want = n;          /* Q4E_EXPERTS=N: at most N experts in VRAM (the rest of the VRAM stays free) */
+        if (getenv("Q4E_EXPERTS") && atoi(getenv("Q4E_EXPERTS")) >= 0) want = (uint32_t)atoi(getenv("Q4E_EXPERTS"));
+        if (want > n) want = n;
+        const uint32_t ns = q4e_gpu_expert_cache(e->gpu, order, want, (uint64_t)(o->vram_reserve_mb ? o->vram_reserve_mb : 640) << 20);
         if (e->verbose) {
             uint64_t tot = 0, hit = 0;
             for (uint32_t i = 0; i < n; i++) tot += cnt[i];
@@ -278,7 +282,7 @@ int64_t q4e_engine_state_save(q4e_engine *e, const char *path) {
     q4e_state_hdr h;
     memset(&h, 0, sizeof h);
     memcpy(h.magic, "Q4ST", 4);
-    h.version = 1; h.pos = e->pos; h.n_trunk = e->m.c.n_trunk; h.n_embd = e->m.c.n_embd;
+    h.version = 2; h.pos = e->pos; h.n_trunk = e->m.c.n_trunk; h.n_embd = e->m.c.n_embd;
     h.n_expert = e->m.c.n_expert; h.mtp = (uint32_t)e->mtp; h.idx_ratio = e->m.c.idx_ratio;
     memcpy(h.ple_prev, e->ple_prev, sizeof h.ple_prev);
     h.bytes = q4e_gpu_state_bytes(e->gpu, e->pos);
@@ -294,7 +298,7 @@ int64_t q4e_engine_state_load(q4e_engine *e, const char *path) {
     if (!f) return -1;
     setvbuf(f, NULL, _IOFBF, 1 << 20);
     q4e_state_hdr h;
-    int ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "Q4ST", 4) && h.version == 1 &&
+    int ok = fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "Q4ST", 4) && h.version == 2 &&
              h.n_trunk == e->m.c.n_trunk && h.n_embd == e->m.c.n_embd && h.n_expert == e->m.c.n_expert &&
              h.mtp == (uint32_t)e->mtp && h.idx_ratio == e->m.c.idx_ratio && h.pos > 0 && h.pos < e->cap &&
              h.bytes == q4e_gpu_state_bytes(e->gpu, h.pos);
@@ -385,6 +389,7 @@ static int32_t step_core(q4e_engine *e, int32_t token, const q4e_sampling *s, fl
     in->top_k = s ? s->top_k : 0;
     in->seed = s ? s->seed : 0;
     _mm_sfence();
+    q4e_gpu_kv_ensure(e->gpu, (uint32_t)(e->pos + 1));
     q4e_gpu_graph_launch(e->gpu, !(s == NULL && logits == NULL && prob == NULL));
 
     const double tn = now_s();
@@ -482,6 +487,7 @@ int q4e_engine_step_spec(q4e_engine *e, int32_t token, const q4e_sampling *s, in
     q4e_ngram_fetch(e->ng, rows, bi->ple_emb[1]);
     e->st.ngram_s += now_s() - tn;
     _mm_sfence();
+    q4e_gpu_kv_ensure(e->gpu, (uint32_t)(e->pos + 2));
     const int32_t seq = q4e_gpu_verify_launch(e->gpu);
     q4e_xchgB *xb = q4e_gpu_xchgB(e->gpu);
     double wait = 0, work = 0;
@@ -535,6 +541,60 @@ void q4e_engine_feed(q4e_engine *e, const int32_t *toks, uint32_t n) {
     for (uint32_t k = 0; k < n; k++)
         if (toks[k] < 0 || (uint32_t)toks[k] >= c->n_vocab) { fprintf(stderr, "q4e: token %d out of range\n", toks[k]); exit(1); }
     uint32_t i = 0;
+    if (!nobatch && !e->mtp && n >= Q4E_BBN && q4e_gpu_bb_ok(e->gpu)) {
+        /* long prompts: blocks of Q4E_BBN tokens, trunk on the tensor cores, CPU experts grouped by expert */
+        q4e_bb_in *bi = q4e_gpu_bb_in(e->gpu);
+        q4e_xchgBB *xb = q4e_gpu_xchgBB(e->gpu);
+        const uint32_t K = c->n_expert_used;
+        if (!e->mbig) e->mbig = q4e_moe_big_new(c->n_embd, c->n_ff_exp, Q4E_BBH, K);
+        for (; i + Q4E_BBN <= n; i += Q4E_BBN) {
+            if (e->pos + Q4E_BBN > e->cap) break;
+            const double t0 = now_s();
+            for (uint32_t b = 0; b < Q4E_BBN; b++) bi->tokens[b] = toks[i + b];
+            bi->pos0 = (int32_t)e->pos;
+            const double tn = now_s();
+            for (uint32_t b = 0; b < Q4E_BBN; b++) {
+                uint64_t rows[Q4E_MAX_PLE_HEADS];
+                q4e_ple_rows(c, toks[i + b], e->ple_prev, rows);
+                q4e_ngram_fetch(e->ng, rows, bi->ple_emb[b]);
+            }
+            e->st.ngram_s += now_s() - tn;
+            _mm_sfence();
+            q4e_gpu_kv_ensure(e->gpu, (uint32_t)(e->pos + Q4E_BBN));
+            const int32_t seq = q4e_gpu_bb_launch(e->gpu);
+            double wait = 0, work = 0;
+            for (uint32_t il = 0; il < c->n_trunk; il++)
+                for (uint32_t h = 0; h < 2; h++) {
+                    q4e_xchgBB *x = xb + h * Q4E_MAX_LAYERS + il;
+                    const double a = now_s();
+                    while (x->req_seq != seq) { _mm_pause(); if (now_s() - a > 20) { fprintf(stderr, "q4e: big batch stuck at layer %u/%u (req %d want %d)\n", il, h, x->req_seq, seq); exit(1); } }
+                    _mm_lfence();
+                    const double bt = now_s();
+                    for (uint32_t k = 0; k < Q4E_BBH * K; k++) {
+                        const int32_t id = x->ids[k];
+                        if (e->route_counts) e->route_counts[il * c->n_expert + (uint32_t)(id >= 0 ? id : -id - 1)]++;
+                        if (e->null_experts && id >= 0) x->ids[k] = -(id + 1);
+                        if (id < 0) e->st.experts_gpu++;
+                    }
+                    e->st.experts += Q4E_BBH * K;
+                    if (e->null_experts) memset(x->y, 0, sizeof x->y);
+                    else q4e_moe_grouped(e->pool, e->mbig, &e->w[il], Q4E_BBH, &x->x[0][0], 2048, x->ids, x->w, (int)K, &x->y[0][0], 2048);
+                    _mm_sfence();
+                    x->done_seq = seq;
+                    wait += bt - a; work += now_s() - bt;
+                }
+            const double a = now_s();
+            while (bi->done_seq != seq) { _mm_pause(); if (now_s() - a > 20) { fprintf(stderr, "q4e: big batch end stuck\n"); exit(1); } }
+            _mm_lfence();
+            q4e_gpu_graph_sync(e->gpu);
+            wait += now_s() - a;
+            e->pos += Q4E_BBN;
+            e->st.tokens += Q4E_BBN;
+            e->st.expert_s += work;
+            e->st.wait_gpu_s += wait;
+            e->st.total_s += now_s() - t0;
+        }
+    }
     if (!nobatch && e->m.c.n_embd <= 2048) {
         q4e_batch_in *bi = q4e_gpu_batch_in(e->gpu);
         q4e_xchgB *xb = q4e_gpu_xchgB(e->gpu);
@@ -551,6 +611,7 @@ void q4e_engine_feed(q4e_engine *e, const int32_t *toks, uint32_t n) {
             }
             e->st.ngram_s += now_s() - tn;
             _mm_sfence();
+            q4e_gpu_kv_ensure(e->gpu, (uint32_t)(e->pos + Q4E_BATCH));
             const int32_t seq = q4e_gpu_batch_launch(e->gpu);
             double wait = 0, work = 0;
             for (uint32_t il = 0; il < c->n_trunk; il++)

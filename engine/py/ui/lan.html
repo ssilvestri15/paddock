@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c0c0d">
+<title>paddock</title>
+<!-- The door of paddock on the local network, for a device that has not signed in yet (see q4lan.py).
+     /pair#CODE: makes a key pair in this browser (the private key is not extractable and stays in IndexedDB) and
+     gives paddock the public key. Any other address: signs paddock's challenge with that key, gets the session
+     cookie and reloads the page it was asked for. -->
+<style>
+  body { background: #0c0c0d; color: #ececee; font: 16px/1.55 -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 56px 24px; }
+  main { max-width: 440px; margin: auto; }
+  h2 { font-weight: 600; margin: 0 0 12px; font-size: 22px; }
+  p { color: #a0a0a6; margin: 0 0 12px; }
+  b { color: #ececee; font-weight: 600; }
+  .spin { width: 18px; height: 18px; border: 2px solid #333; border-top-color: #e10600; border-radius: 50%; display: inline-block; animation: r .8s linear infinite; vertical-align: -3px; margin-right: 8px; }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+<main id="m"><p><span class="spin"></span>Un attimo…</p></main>
+<script>
+const show = (title, ...lines) => { document.getElementById("m").innerHTML = "<h2>" + title + "</h2>" + lines.map((l) => "<p>" + l + "</p>").join(""); };
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+function store(mode, fn) {
+  return new Promise((ok, ko) => {
+    const rq = indexedDB.open("paddock", 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore("keys");
+    rq.onerror = () => ko(rq.error);
+    rq.onsuccess = () => { const t = rq.result.transaction("keys", mode); const r = fn(t.objectStore("keys")); t.oncomplete = () => ok(r && r.result); t.onerror = () => ko(t.error); };
+  });
+}
+const post = (u, b) => fetch(u, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) });
+
+async function signIn(back) {
+  const dev = await store("readonly", (s) => s.get("device"));
+  if (!dev) {
+    show("Questo dispositivo non è abbinato a paddock",
+         "paddock si apre solo dai dispositivi abbinati. Sul PC, nel pannello del motore, scegli <b>Dal telefono › Aggiungi un dispositivo</b> e apri qui il link che ti dà.",
+         "Il link vale una volta sola, per 15 minuti.");
+    return;
+  }
+  const ch = await (await fetch("/api/lan/challenge")).json();
+  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, dev.key, new TextEncoder().encode(ch.nonce));
+  const r = await post("/api/lan/signin", { id: dev.id, nonce: ch.nonce, sig: b64(sig) });
+  if (!r.ok) {
+    show("Questo dispositivo non è più autorizzato", "L'accesso è stato tolto dal PC. Per rientrare serve un nuovo link di abbinamento.");
+    return;
+  }
+  const n = +(sessionStorage.getItem("paddock-tries") || 0);     // a cookie that does not stick would loop
+  if (n > 2) { show("Accesso non riuscito", "Safari non tiene il cookie di sessione: controlla che i cookie non siano bloccati per questo sito."); return; }
+  sessionStorage.setItem("paddock-tries", n + 1);
+  location.replace(back);
+}
+
+async function pairNow(code) {
+  if (!code) { show("Link incompleto", "Apri il link di abbinamento così com'è, senza tagliarlo."); return; }
+  const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const pub = await crypto.subtle.exportKey("spki", kp.publicKey);
+  const r = await post("/api/lan/pair", { code, pub: b64(pub) });
+  if (!r.ok) { show("Link scaduto o già usato", "Ogni link abbina un solo dispositivo, entro 15 minuti. Chiedine un altro dal PC."); return; }
+  const d = await r.json();
+  await store("readwrite", (s) => s.put({ id: d.id, key: kp.privateKey }, "device"));
+  history.replaceState(null, "", "/");
+  await signIn("/");
+}
+
+(async () => {
+  try {
+    if (!window.crypto || !crypto.subtle || !window.indexedDB) {
+      show("Questo browser non può tenere la chiave", "Serve un browser con WebCrypto e IndexedDB: su iPhone usa Safari.");
+      return;
+    }
+    if (location.pathname === "/pair") await pairNow(location.hash.slice(1));
+    else await signIn(location.pathname + location.search);
+  } catch (e) {
+    show("Qualcosa non va", String(e && e.message || e));
+  }
+})();
+</script>
+</html>

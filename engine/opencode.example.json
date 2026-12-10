@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "paddock": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "paddock (questo PC)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "paddock"
+      },
+      "models": {
+        "Qwen4-35B-A3B-UD-IQ4_XS": {
+          "name": "Qwen4 35B A3B (paddock)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 65536, "output": 8192 }
+        }
+      }
+    }
+  },
+  "model": "paddock/Qwen4-35B-A3B-UD-IQ4_XS"
+}

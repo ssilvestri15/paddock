@@ -1,5 +1,6 @@
 // Qwen4-35B-A3B trunk on the GPU (sm_89). Kernels follow src/ref.c step by step; weights
 // stay in their GGUF formats (F32, F16, BF16, Q8_0, Q5_K, Q6_K) and are dequantized on the fly.
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -729,7 +730,7 @@ __device__ __forceinline__ void rope_pair(float *x, uint32_t half, const float *
 
 /* Blocks 0..H-1: q heads (rms, rope) and gates; blocks H..H+Hkv-1: k heads into the cache, v copy. */
 __global__ void k_attn_prep(const float *qg, const float *kraw, const float *vraw, const float *qn, const float *kn,
-                            const float *freq, const dtok *t, float *q, float *gate, float *kc, float *vc,
+                            const float *freq, const dtok *t, float *q, float *gate, __half *kc, __half *vc,
                             uint32_t H, uint32_t Hkv, uint32_t D, uint32_t half, float eps) {
     __shared__ float buf[512], sh[32];
     const uint32_t b = blockIdx.x, i = threadIdx.x;
@@ -746,8 +747,8 @@ __global__ void k_attn_prep(const float *qg, const float *kraw, const float *vra
         gate[b * D + i] = qg[(uint64_t)b * 2 * D + D + i];
     } else {
         const uint32_t h = b - H;
-        kc[((uint64_t)pos * Hkv + h) * D + i] = buf[i];
-        vc[((uint64_t)pos * Hkv + h) * D + i] = vraw[h * D + i];
+        kc[((uint64_t)pos * Hkv + h) * D + i] = __float2half(buf[i]);
+        vc[((uint64_t)pos * Hkv + h) * D + i] = __float2half(vraw[h * D + i]);
     }
 }
 
@@ -768,11 +769,11 @@ __global__ void k_idx_prep(float *qi, const float *kraw, const float *qn, const 
         qi[b * Di + i] = buf[i];
         return;
     }
-    ik[(uint64_t)pos * Di + i] = kraw[i];
+    ik[(uint64_t)(pos % ratio) * Di + i] = kraw[i];
     if ((uint32_t)(pos + 1) % ratio) return;
     const uint32_t blk = (uint32_t)pos / ratio;
     float acc = 0.0f;
-    for (uint32_t r = 0; r < ratio; r++) acc += r + 1 == ratio ? kraw[i] : ik[((uint64_t)blk * ratio + r) * Di + i];
+    for (uint32_t r = 0; r < ratio; r++) acc += r + 1 == ratio ? kraw[i] : ik[(uint64_t)r * Di + i];
     acc /= ratio;
     const float ss = block_sum<128>(acc * acc, sh);
     buf[i] = acc * rsqrtf(ss / Di + eps) * kn[i];
@@ -862,7 +863,7 @@ __global__ void __launch_bounds__(1024) k_select(const float *score, const dtok 
 
 #define ATT_MAX 2304
 /* One block (256 threads = D) per query head over the selected tokens. */
-__global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate, const float *kc, const float *vc,
+__global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate, const __half *kc, const __half *vc,
                                               const int32_t *sel, const int32_t *n_sel_p, float *o, uint32_t H, uint32_t Hkv, uint32_t D) {
     __shared__ float p[ATT_MAX], sh[32], qsh[256];
     const uint32_t h = blockIdx.x, kvh = h / (H / Hkv), tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -871,10 +872,11 @@ __global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate,
     qsh[tid] = q[h * D + tid];
     __syncthreads();
     for (int i = w; i < n_sel; i += 8) {
-        const float *kt = kc + ((uint64_t)sel[i] * Hkv + kvh) * D + lane * 8;
+        const uint4 raw = *(const uint4 *)(kc + ((uint64_t)sel[i] * Hkv + kvh) * D + lane * 8);
+        const __half2 *kt = (const __half2 *)&raw;
         float acc = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 8; k++) acc += qsh[lane * 8 + k] * kt[k];
+        for (int k = 0; k < 4; k++) { const float2 f = __half22float2(kt[k]); acc += qsh[lane * 8 + 2 * k] * f.x + qsh[lane * 8 + 2 * k + 1] * f.y; }
         acc = warp_sum(acc);
         if (lane == 0) p[i] = acc * scale;
     }
@@ -886,7 +888,7 @@ __global__ void __launch_bounds__(256) k_attn(const float *q, const float *gate,
     for (int i = tid; i < n_sel; i += 256) { const float e = expf(p[i] - mx); p[i] = e; sum += e; }
     sum = block_sum<256>(sum, sh);
     float acc = 0.0f;
-    for (int i = 0; i < n_sel; i++) acc += p[i] * vc[((uint64_t)sel[i] * Hkv + kvh) * D + tid];
+    for (int i = 0; i < n_sel; i++) acc += p[i] * __half2float(vc[((uint64_t)sel[i] * Hkv + kvh) * D + tid]);
     o[h * D + tid] = acc / sum * sigm(gate[h * D + tid]);
 }
 
@@ -1177,7 +1179,8 @@ struct dlayer {
     dmat ple_key, ple_value; float *ple_nk, *ple_nq, *ple_nc, *ple_conv;
     dmat router, sh_gate, sh_up, sh_down, sh_inp;
     float *lin_state, *lin_hist;      /* linear layers */
-    float *kc, *vc, *ik, *bk;         /* attention layers */
+    __half *kc, *vc;                  /* attention layers: K and V in fp16 */
+    float *ik, *bk;                   /* ik: ring of the last idx_ratio raw indexer keys */
     dmat eh_proj, head_down, head_up; float *enorm, *hnorm, *head_norm;   /* MTP layer */
     float *snap_state, *snap_hist;    /* linear layers: state after the first verify token */
 };
@@ -1236,6 +1239,11 @@ struct q4e_gpu {
     int32_t mseq, *mseqd;
     cudaGraphExec_t graph_m[Q4E_MTP_KINDS], graph_v;
     int32_t hseq;          /* host copy of the token sequence number */
+    struct bbstate *bb;    /* big batches (gpu_bb.cuh), allocated on first use */
+    struct kvreg *kv[Q4E_MAX_LAYERS * 2];   /* KV caches in reserved address space, mapped as the positions grow */
+    int nkv;
+    size_t kv_pp, kv_gran;  /* bytes per position of one cache; mapping granularity */
+    uint32_t kv_npos;       /* positions mapped in every cache */
 };
 
 static void *dalloc(q4e_gpu *g, size_t n) {
@@ -1244,6 +1252,73 @@ static void *dalloc(q4e_gpu *g, size_t n) {
     CK(cudaMemset(p, 0, n ? n : 1));
     g->vram += n;
     return p;
+}
+
+/* KV caches take VRAM only for the positions in use: the whole context is reserved as address space (so the
+ * pointers in the CUDA graphs never change) and physical memory is mapped in granularity-sized chunks as the
+ * position grows (q4e_gpu_kv_ensure), and given back when a conversation is reset or a shorter state is loaded.
+ * Q4E_KV_FULL=1: the old fixed allocation. */
+struct kvreg { CUdeviceptr base; size_t res, mapped; int nh; CUmemGenericAllocationHandle h[4096]; };
+static CUmemAllocationProp kv_prop() {
+    CUmemAllocationProp pr; memset(&pr, 0, sizeof pr);
+    int dev = 0; CK(cudaGetDevice(&dev));
+    pr.type = CU_MEM_ALLOCATION_TYPE_PINNED; pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE; pr.location.id = dev;
+    return pr;
+}
+#define CKD(x) do { CUresult r_ = (x); if (r_ != CUDA_SUCCESS) { fprintf(stderr, "q4e cuda driver: %s = %d (%s:%d)\n", #x, (int)r_, __FILE__, __LINE__); exit(1); } } while (0)
+static void *kv_reserve(q4e_gpu *g, size_t bytes, size_t per_pos) {
+    static int full = -1;
+    if (full < 0) { const char *v = getenv("Q4E_KV_FULL"); full = v && *v == '1'; }
+    if (full || g->nkv >= Q4E_MAX_LAYERS * 2) return dalloc(g, bytes);
+    const CUmemAllocationProp pr = kv_prop();
+    if (!g->kv_gran) CKD(cuMemGetAllocationGranularity(&g->kv_gran, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    kvreg *r = (kvreg *)calloc(1, sizeof(kvreg));
+    r->res = (bytes + g->kv_gran - 1) / g->kv_gran * g->kv_gran;
+    if (r->res / g->kv_gran > 4096) { free(r); return dalloc(g, bytes); }
+    CKD(cuMemAddressReserve(&r->base, r->res, 0, 0, 0));
+    g->kv_pp = per_pos;
+    g->kv[g->nkv++] = r;
+    return (void *)r->base;
+}
+extern "C" void q4e_gpu_kv_ensure(q4e_gpu *g, uint32_t npos) {
+    if (npos > g->cap) npos = g->cap;
+    if (!g->nkv || npos <= g->kv_npos) return;
+    const CUmemAllocationProp pr = kv_prop();
+    CUmemAccessDesc ad; memset(&ad, 0, sizeof ad);
+    ad.location = pr.location; ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const size_t want = (size_t)npos * g->kv_pp;
+    for (int i = 0; i < g->nkv; i++) {
+        kvreg *r = g->kv[i];
+        while (r->mapped < want && r->mapped < r->res) {
+            CUmemGenericAllocationHandle h;
+            CKD(cuMemCreate(&h, g->kv_gran, &pr, 0));
+            CKD(cuMemMap(r->base + r->mapped, g->kv_gran, 0, h, 0));
+            CKD(cuMemSetAccess(r->base + r->mapped, g->kv_gran, &ad, 1));
+            r->h[r->nh++] = h;
+            r->mapped += g->kv_gran;
+            g->vram += g->kv_gran;
+        }
+    }
+    g->kv_npos = npos;
+}
+/* Gives back the chunks past npos positions (the GPU must be idle). */
+static void kv_trim(q4e_gpu *g, uint32_t npos) {
+    if (!g->nkv) return;
+    const size_t keep = (size_t)npos * g->kv_pp;
+    CK(cudaDeviceSynchronize());
+    uint32_t mapped = g->cap;
+    for (int i = 0; i < g->nkv; i++) {
+        kvreg *r = g->kv[i];
+        while (r->nh && r->mapped - g->kv_gran >= keep && r->mapped > keep) {
+            r->mapped -= g->kv_gran;
+            CKD(cuMemUnmap(r->base + r->mapped, g->kv_gran));
+            CKD(cuMemRelease(r->h[--r->nh]));
+            g->vram -= g->kv_gran;
+        }
+        const uint32_t p = (uint32_t)(r->mapped / g->kv_pp);
+        if (p < mapped) mapped = p;
+    }
+    g->kv_npos = mapped;
 }
 
 static uint32_t gtype(uint32_t t) {
@@ -1262,6 +1337,21 @@ static dmat up_mat(q4e_gpu *g, const q4e_mat *w, uint64_t nrows) {
     d.ncols = (uint32_t)w->ncols;
     d.nrows = (uint32_t)nrows;
     d.rb = (uint32_t)w->row_bytes;
+    static int keep = -1;
+    if (keep < 0) { const char *v = getenv("Q4E_F32_KEEP"); keep = v && *v == '1'; }
+    if (d.type == T_F32 && !keep) {
+        /* float32 matrices (the routers: 82 MB read at every token) go to VRAM as float16: half the bytes */
+        const uint64_t n = nrows * w->ncols;
+        __half *h = (__half *)malloc(n * sizeof(__half));
+        const float *src = (const float *)w->data;
+        for (uint64_t i = 0; i < n; i++) h[i] = __float2half(src[i]);
+        d.type = T_F16; d.rb = (uint32_t)(w->ncols * sizeof(__half));
+        void *p = dalloc(g, n * sizeof(__half));
+        CK(cudaMemcpy(p, h, n * sizeof(__half), cudaMemcpyHostToDevice));
+        free(h);
+        d.d = (const uint8_t *)p;
+        return d;
+    }
     void *p = dalloc(g, nrows * w->row_bytes);
     CK(cudaMemcpy(p, w->data, nrows * w->row_bytes, cudaMemcpyHostToDevice));
     d.d = (const uint8_t *)p;
@@ -1320,7 +1410,19 @@ extern "C" q4e_gpu *q4e_gpu_new(const q4e_model *m, uint32_t cap) {
     const uint32_t E = c->n_embd, hc = c->n_hc, HD = E * hc;
     if (E > 4096 || c->head_dim != 256 || c->lin_head_dim != 128 || c->idx_head_dim != 128) { fprintf(stderr, "q4e cuda: unexpected dims\n"); exit(1); }
     if (c->idx_top_k + 4 * c->idx_ratio > ATT_MAX) { fprintf(stderr, "q4e cuda: ATT_MAX too small\n"); exit(1); }
-    g->tok_embd = up(g, &m->token_embd);
+    {   /* the token embeddings stay in host memory (pinned, mapped): one row is read per token */
+        const q4e_mat *w = &m->token_embd;
+        const size_t nb = (size_t)w->nrows * w->row_bytes;
+        void *h = NULL, *dp = NULL;
+        if (!(getenv("Q4E_EMBD_GPU") && *getenv("Q4E_EMBD_GPU") == '1') && cudaHostAlloc(&h, nb, cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer(&dp, h, 0) == cudaSuccess) {
+            memcpy(h, w->data, nb);
+            g->tok_embd.type = gtype(w->type); g->tok_embd.ncols = (uint32_t)w->ncols; g->tok_embd.nrows = (uint32_t)w->nrows;
+            g->tok_embd.rb = (uint32_t)w->row_bytes; g->tok_embd.d = (const uint8_t *)dp;
+        } else {
+            cudaGetLastError();
+            g->tok_embd = up(g, w);
+        }
+    }
     g->output = up(g, &m->output);
     g->out_hc_down = up(g, &m->output_hc_down);
     g->out_hc_up = up(g, &m->output_hc_up);
@@ -1360,10 +1462,11 @@ extern "C" q4e_gpu *q4e_gpu_new(const q4e_model *m, uint32_t cap) {
             d->attn_kn = up_f32(g, &l->attn_k_norm);
             d->idx_qn = up_f32(g, &l->idx_q_norm);
             d->idx_kn = up_f32(g, &l->idx_k_norm);
-            const size_t kv = (size_t)cap * c->n_head_kv * c->head_dim * sizeof(float);
-            d->kc = (float *)dalloc(g, kv);
-            d->vc = (float *)dalloc(g, kv);
-            d->ik = (float *)dalloc(g, (size_t)cap * c->idx_head_dim * sizeof(float));
+            const size_t kv = (size_t)cap * c->n_head_kv * c->head_dim * sizeof(__half);
+            const size_t pp = (size_t)c->n_head_kv * c->head_dim * sizeof(__half);
+            d->kc = (__half *)(il < c->n_trunk ? kv_reserve(g, kv, pp) : dalloc(g, kv));   /* the MTP layer writes slot cap - 1 */
+            d->vc = (__half *)(il < c->n_trunk ? kv_reserve(g, kv, pp) : dalloc(g, kv));
+            d->ik = (float *)dalloc(g, (size_t)c->idx_ratio * c->idx_head_dim * sizeof(float));
             d->bk = (float *)dalloc(g, (size_t)(cap / c->idx_ratio + 1) * c->idx_head_dim * sizeof(float));
         }
         if (il == c->ple_layer) {
@@ -1427,6 +1530,7 @@ extern "C" void q4e_gpu_reset(q4e_gpu *g) {
     }
     CK(cudaMemsetAsync(g->ple_hist, 0, (size_t)(c->ple_conv - 1) * c->ple_ngram * c->n_embd * c->n_hc * sizeof(float), g->st));
     CK(cudaStreamSynchronize(g->st));
+    kv_trim(g, 0);
 }
 
 /* ---- sequence state: save / restore ----
@@ -1446,9 +1550,9 @@ static int state_spans(q4e_gpu *g, uint32_t pos, void **ptr, size_t *len, int ma
             SPAN(d->lin_hist, (size_t)(c->lin_conv - 1) * conv_dim * sizeof(float));
         }
         if (d->kc) {
-            SPAN(d->kc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(float));
-            SPAN(d->vc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(float));
-            SPAN(d->ik, (size_t)pos * c->idx_head_dim * sizeof(float));
+            SPAN(d->kc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(__half));
+            SPAN(d->vc, (size_t)pos * c->n_head_kv * c->head_dim * sizeof(__half));
+            SPAN(d->ik, (size_t)c->idx_ratio * c->idx_head_dim * sizeof(float));
             SPAN(d->bk, (size_t)(pos / c->idx_ratio + 1) * c->idx_head_dim * sizeof(float));
         }
     }
@@ -1469,6 +1573,7 @@ extern "C" uint64_t q4e_gpu_state_bytes(q4e_gpu *g, uint32_t pos) {
 extern "C" int q4e_gpu_state_io(q4e_gpu *g, uint32_t pos, FILE *f, int save) {
     if (pos > g->cap) return -1;
     void *p[4 * Q4E_MAX_LAYERS + 8]; size_t l[4 * Q4E_MAX_LAYERS + 8];
+    if (!save) { kv_trim(g, pos); q4e_gpu_kv_ensure(g, pos); }
     const int n = state_spans(g, pos, p, l, 4 * Q4E_MAX_LAYERS + 8);
     if (n < 0) return -1;
     const size_t CH = (size_t)32 << 20;
@@ -2271,3 +2376,5 @@ extern "C" void q4e_gpu_spec_restore(q4e_gpu *g) {
     }
     CK(cudaMemcpyAsync(g->ple_hist, g->snap_ple, (size_t)(c->ple_conv - 1) * c->ple_ngram * c->n_embd * c->n_hc * sizeof(float), cudaMemcpyDeviceToDevice, g->st));
 }
+
+#include "gpu_bb.cuh"

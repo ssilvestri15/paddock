@@ -115,8 +115,10 @@ class StateCache:
         except OSError:
             pass
 
-    def save(self, engine):
-        """Writes the engine's current sequence state (its hist) to disk. Call with the engine held."""
+    def save(self, engine, prefix=False):
+        """Writes the engine's current sequence state (its hist) to disk. Call with the engine held.
+        prefix=True: a checkpoint shared by conversations (the end of a system prompt), kept when a longer state
+        of the same conversation is saved later."""
         h = list(engine.hist)
         if len(h) < self.MIN_TOKENS or engine.pending or engine.pos() != len(h):
             return False
@@ -125,15 +127,17 @@ class StateCache:
                 if e["tag"] == self.tag and e["n"] <= len(h) and h[:e["n"]] == e["tokens"]:
                     if e["n"] == len(h):          # already saved
                         e["used"] = time.time()
+                        e["prefix"] = e.get("prefix") or prefix
                         self._save_index()
                         return True
-                    self._drop(e)                 # a shorter state of the same conversation: superseded
+                    if not e.get("prefix"):
+                        self._drop(e)             # a shorter state of the same conversation: superseded
             fn = uuid.uuid4().hex + ".q4st"
             n = engine.lib.q4e_api_state_save(engine.e, os.path.join(self.dir, fn).encode("mbcs"))
             if n <= 0:
                 return False
             self.entries.append({"file": fn, "n": len(h), "bytes": int(n), "used": time.time(), "tag": self.tag,
-                                 "tokens": h})
+                                 "tokens": h, "prefix": prefix})
             self.saves += 1
             total = sum(e["bytes"] for e in self.entries)
             for e in sorted(self.entries, key=lambda e: e["used"]):
@@ -143,6 +147,11 @@ class StateCache:
                 self._drop(e)
             self._save_index()
             return True
+
+    def has(self, tokens):
+        """Whether a state of exactly these tokens is saved."""
+        with self.lock:
+            return any(e["tag"] == self.tag and e["n"] == len(tokens) and e["tokens"] == tokens for e in self.entries)
 
     def best(self, tokens, at_least=0):
         """The longest saved state that is a strict prefix of tokens and longer than at_least tokens."""

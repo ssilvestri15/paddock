@@ -86,6 +86,36 @@ q4e_batch_in *q4e_gpu_batch_in(q4e_gpu *g);
 int32_t q4e_gpu_batch_launch(q4e_gpu *g);      /* returns the batch sequence number */
 
 
+/* Big batches for long prompts (Q4E_BBN tokens per launch, two halves of Q4E_BBH): the trunk matrices are
+ * multiplied on the tensor cores (int8 mma), and the CPU computes the routed experts of a whole half grouped by
+ * expert (q4e_moe_grouped). Same protocol as the small batches: for every layer il the host answers the slot of
+ * half 0 (il) then of half 1 (Q4E_MAX_LAYERS + il). ids < 0: computed on the GPU (VRAM cache), skip. */
+#define Q4E_BBH 128
+#define Q4E_BBN (2 * Q4E_BBH)
+#define Q4E_BBK 8
+typedef struct {
+    volatile int32_t req_seq; int32_t pad0[15];
+    volatile int32_t done_seq; int32_t pad1[15];
+    int32_t ids[Q4E_BBH * Q4E_BBK];
+    float w[Q4E_BBH * Q4E_BBK];
+    float x[Q4E_BBH][2048];
+    float y[Q4E_BBH][2048];
+} q4e_xchgBB;
+typedef struct {
+    int32_t tokens[Q4E_BBN];
+    int32_t pos0, seq;
+    volatile int32_t done_seq;
+    int32_t pad[13];
+    float ple_emb[Q4E_BBN][2048];
+} q4e_bb_in;
+/* Maps KV memory for positions [0, npos) (call before a launch that writes them). */
+void q4e_gpu_kv_ensure(q4e_gpu *g, uint32_t npos);
+/* 0 when the model does not fit the big-batch kernels (then the small batches are used). */
+int q4e_gpu_bb_ok(q4e_gpu *g);
+q4e_xchgBB *q4e_gpu_xchgBB(q4e_gpu *g);        /* 2 * Q4E_MAX_LAYERS slots; allocates on first use */
+q4e_bb_in *q4e_gpu_bb_in(q4e_gpu *g);
+int32_t q4e_gpu_bb_launch(q4e_gpu *g);         /* returns the sequence number */
+
 /* Uploads routed experts to VRAM in the given priority order (entries il * n_expert + e) until
  * free VRAM - reserve_bytes is used; returns the number cached. Call before the first graph launch. */
 uint32_t q4e_gpu_expert_cache(q4e_gpu *g, const uint32_t *order, uint32_t n, uint64_t reserve_bytes);   /* prints matvec bandwidth per trunk matrix kind */

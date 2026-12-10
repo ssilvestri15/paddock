@@ -8,15 +8,20 @@ GUI: http://HOST:PORT/ -- chat, a ds4-style agent with subagents and Windows too
 One engine, requests served one at a time. The token history of the last request is kept: a new
 prompt that extends it (the usual multi-turn chat) only feeds the new tokens.
 """
-import argparse, urllib.parse, codecs, re, ctypes, json, os, sys, threading, time, uuid
+import argparse, subprocess, urllib.parse, codecs, re, ctypes, json, os, sys, threading, time, uuid, hmac
+import http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import q4tok  # noqa: E402
-import q4agent, q4sched  # noqa: E402
+import q4agent, q4sched, q4voice, q4lan, q4qr  # noqa: E402
 
 import jinja2  # noqa: E402
+
+# context sizes the GUI offers: the attention caches take about 48 KB of VRAM a token, and an 8 GB GPU cannot
+# allocate much more than 64k next to the trunk (a failed allocation would end the process)
+CTX_CHOICES = (8192, 16384, 32768, 65536)
 
 
 def _prefix_tail(s, pat):
@@ -58,6 +63,7 @@ class Engine:
         self.mtp = bool(L.q4e_api_mtp(self.e))
         self.lock = threading.Lock()
         self.cache = None         # q4sched.StateCache: sequence states of other conversations
+        self.turn_end = None      # token id that ends a chat turn: the end of the system turn becomes a checkpoint
         self.restored = 0         # tokens the last prefill took from the cache instead of feeding them
 
     def pos(self):
@@ -92,22 +98,48 @@ class Engine:
             self.lib.q4e_api_reset(self.e)
             self.hist = []
             new = tokens
+        base = len(tokens) - len(new)
+        cut = self._checkpoint_at(tokens, base)
+        if cut:   # read up to the end of the system turn, save that state for the other conversations, go on
+            if cancel is not None and cancel.is_set():
+                return None, 0
+            arr = (ctypes.c_int32 * (cut - base))(*tokens[base:cut])
+            self.lib.q4e_api_feed(self.e, arr, cut - base, *smp)
+            self.hist = list(tokens[:cut])
+            self.cache.save(self, prefix=True)
+            new = tokens[cut:]
         if cancel is None:
             arr = (ctypes.c_int32 * len(new))(*new)
             nxt = self.lib.q4e_api_feed(self.e, arr, len(new), *smp)
             self.hist = list(tokens)
-            return nxt, len(new)
+            return nxt, len(tokens) - base
         # background work: feed in blocks, so that interactive work waiting behind it can preempt it
-        base, nxt = len(tokens) - len(new), None
+        start, nxt = len(tokens) - len(new), None
         for i in range(0, len(new), self.PREEMPT_CHUNK):
             if cancel.is_set():
-                self.hist = list(tokens[:base + i])
-                return None, i
+                self.hist = list(tokens[:start + i])
+                return None, start + i - base
             part = new[i:i + self.PREEMPT_CHUNK]
             arr = (ctypes.c_int32 * len(part))(*part)
             nxt = self.lib.q4e_api_feed(self.e, arr, len(part), *smp)
         self.hist = list(tokens)
-        return nxt, len(new)
+        return nxt, len(tokens) - base
+
+    def _checkpoint_at(self, tokens, base):
+        """Where to save a shared checkpoint while feeding tokens[base:]: just after the first end of turn (the
+        system prompt, tools included), when that prompt is long, lies in the part to feed, is followed by more
+        tokens, and is not saved yet. 0: none."""
+        if not self.cache or self.turn_end is None:
+            return 0
+        try:
+            cut = tokens.index(self.turn_end) + 1
+        except ValueError:
+            return 0
+        if cut + 1 < len(tokens) and tokens[cut] in self.newline_ids:
+            cut += 1
+        if cut < self.cache.MIN_TOKENS or cut <= base or cut >= len(tokens) or self.cache.has(tokens[:cut]):
+            return 0
+        return cut
 
     PREEMPT_CHUNK = 512
 
@@ -128,7 +160,118 @@ class Engine:
         return nxt
 
 
+TOOL_OPEN = "<tool_call>"
+
+
+def _template_messages(messages):
+    """OpenAI clients (opencode, the OpenAI SDKs) send a call's arguments as a JSON string, and may send content
+    None or as a list of parts; Qwen4's template reads arguments only as a mapping and content as text."""
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        m = dict(m)
+        c = m.get("content")
+        if c is None:
+            m["content"] = ""
+        elif isinstance(c, list) and all(isinstance(p, dict) and p.get("type") == "text" for p in c):
+            m["content"] = "".join(p.get("text", "") for p in c)
+        if m.get("tool_calls"):
+            calls = []
+            for tc in m["tool_calls"]:
+                tc = dict(tc)
+                fn = dict(tc.get("function") or {})
+                a = fn.get("arguments")
+                if isinstance(a, str):
+                    try:
+                        a = json.loads(a) if a.strip() else {}
+                    except ValueError:
+                        a = {"input": a}
+                    fn["arguments"] = a if isinstance(a, dict) else {"input": a}
+                tc["function"] = fn
+                calls.append(tc)
+            m["tool_calls"] = calls
+        out.append(m)
+    return out
+
+
+def _openai_calls(text, tools):
+    """The Qwen4 tool calls in text -> OpenAI tool_calls (arguments as a JSON string), typed by the request's
+    tool schemas."""
+    types = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+        if isinstance(fn, dict) and fn.get("name"):
+            types[fn["name"]] = q4agent.param_types(fn)
+    return [{"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+            for name, args in q4agent.parse_tool_calls(text, types or {"": {}})]
+
+
+class ToolSplit:
+    """Streams the content of a reply up to its first <tool_call>, holding back a tail that could be the start of
+    that tag; what follows the tag is kept for the tool calls."""
+    def __init__(self, send):
+        self.send, self.buf, self.calls = send, "", None
+
+    def feed(self, s):
+        if self.calls is not None:
+            self.calls += s
+            return
+        self.buf += s
+        i = self.buf.find(TOOL_OPEN)
+        if i >= 0:
+            if self.buf[:i].strip():
+                self.send(self.buf[:i].rstrip())
+            self.calls, self.buf = self.buf[i:], ""
+            return
+        keep = next((k for k in range(min(len(TOOL_OPEN) - 1, len(self.buf)), 0, -1)
+                     if TOOL_OPEN.startswith(self.buf[-k:])), 0)
+        out, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+        if out:
+            self.send(out)
+
+    def close(self):
+        if self.calls is None and self.buf:
+            self.send(self.buf)
+        self.buf = ""
+        return self.calls or ""
+
+
+class _V1Log:
+    """One line in the server log per /v1 request: how much of the prompt the engine had to read again, and
+    where it stopped matching what the engine held (to see why a client is slow)."""
+    def __init__(self, srv, ids, req):
+        self.srv, self.ids, self.req = srv, ids, req
+
+    def __enter__(self):
+        h = self.srv.engine.hist
+        n = 0
+        for a, b in zip(h, self.ids):
+            if a != b:
+                break
+            n += 1
+        self.common, self.held, self.t = n, len(h), time.time()
+
+    def __exit__(self, *exc):
+        e, ids = self.srv.engine, self.ids
+        fed = len(ids) - max(e.restored, self.common if self.common == self.held else 0)
+        where = ""
+        if self.common < min(self.held, len(ids)):
+            tok = self.srv.tok
+            where = " | diverge al token %d: engine %r, richiesta %r" % (
+                self.common, tok.decode(e.hist[self.common:self.common + 12])[:60] if len(e.hist) > self.common else "",
+                tok.decode(ids[self.common:self.common + 12])[:60])
+        print("v1: prompt %d token, in comune con l'engine %d di %d, ripristinati dalla cache %d, da leggere ~%d, "
+              "strumenti %d, %.1f s%s" % (len(ids), self.common, self.held, e.restored, fed,
+                                          len(self.req.get("tools") or []), time.time() - self.t, where),
+              file=sys.stderr, flush=True)
+        return False
+
+
 class Server:
+    token = ""          # the access key of paddock.exe (PADDOCK_TOKEN); empty: no gate
     def __init__(self, args):
         self.args = args
         self.tok = q4tok.Q4Tokenizer(args.model)
@@ -150,13 +293,48 @@ class Server:
         self.model_name = args.name or os.path.basename(args.model).split("-0000")[0]
         self.agent = q4agent.Agent(self, args.workspace, args.sessions, args.mcp_config, args.skills or ())
         self.agent.idle_compact, self.agent.idle_after = args.idle_compact > 0, args.idle_compact
+        self.voice = q4voice.Voice(args.whisper) if args.whisper else None
+        self.lan = q4lan.Lan(args.lan_dir) if args.lan_dir else None
+        self.profiles = {}            # one-time downloads of new devices' profiles: key -> (name, bytes, expiry)
+        self._fw = (0, None)
+
+    def firewall_open(self):
+        """True if the firewall rule for the LAN port is there and on, False if not, None if unknown (cached 30 s)."""
+        if os.name != "nt" or not self.lan:
+            return None
+        t, v = self._fw
+        if time.time() - t < 30:
+            return v
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                  "(Get-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue | "
+                                  "Where-Object Enabled -eq 'True' | Measure-Object).Count" % FW_RULE],
+                                 capture_output=True, text=True, timeout=15, creationflags=0x08000000).stdout.strip()
+            v = out.isdigit() and int(out) > 0
+        except (OSError, subprocess.SubprocessError):
+            v = None
+        self._fw = (time.time(), v)
+        return v
+
+    def open_firewall(self):
+        """Asks Windows (with its UAC prompt, on this PC) to let the local network reach the LAN port."""
+        port = int(self.lan.conf["port"])
+        cmd = ("Remove-NetFirewallRule -DisplayName '{r}' -ErrorAction SilentlyContinue; "
+               "New-NetFirewallRule -DisplayName '{r}' -Description 'paddock su HTTPS con certificato del dispositivo' "
+               "-Direction Inbound -Action Allow -Protocol TCP -LocalPort {p} -Profile Private -RemoteAddress LocalSubnet "
+               "-Program '{py}'").format(r=FW_RULE, p=port, py=sys.executable.replace("'", "''"))
+        ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe",
+                                            '-NoProfile -WindowStyle Hidden -Command "%s"' % cmd, None, 0)
+        self._fw = (0, None)
 
     def _new_engine(self):
         a = self.args
         e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve)
         if self.cache:            # states are valid only for the same weights and context size
-            self.cache.tag = "%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
+            self.cache.tag = "st2|%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
             e.cache = self.cache
+            e.turn_end = self.tok.im_end
+            e.newline_ids = set(self.tok.encode("\n"))
         return e
 
     def _set_override_env(self, variant):
@@ -169,27 +347,41 @@ class Server:
 
     def set_variant(self, variant):
         """Reloads the engine with or without the uncensored overlay (tensors are replaced at load time)."""
-        if variant == self.variant:
+        self._reload(variant=variant)
+
+    def set_ctx(self, ctx):
+        """Reloads the engine with another context size. The attention caches live in VRAM (about 48 KB a token
+        here), so a bigger context leaves fewer experts cached on the GPU. Chats longer than a smaller context are
+        compacted at their next message."""
+        self._reload(ctx=ctx)
+
+    def _reload(self, variant=None, ctx=None):
+        variant, ctx = variant or self.variant, ctx or self.args.ctx
+        if variant == self.variant and ctx == self.args.ctx:
             return
         old = self.engine
-        with self.sched.use(q4sched.INTERACTIVE, "cambio variante"), old.lock:
+        with self.sched.use(q4sched.INTERACTIVE, "ricarico il motore"), old.lock:
             if self.cache:
                 self.cache.save(old)
             old.lib.q4e_api_free(old.e)
             old.e = None
-            prev = self.variant
-            self.variant = variant
+            prev = (self.variant, self.args.ctx)
+            self.variant, self.args.ctx = variant, ctx
             self._set_override_env(variant)
             try:
                 self.engine = self._new_engine()
             except Exception:
-                self.variant = prev
-                self._set_override_env(prev)      # put the previous variant back
+                self.variant, self.args.ctx = prev          # put the previous engine back
+                self._set_override_env(prev[0])
                 self.engine = self._new_engine()
                 raise
+        if self.args.ini and os.name == "nt":    # paddock.exe starts with the settings chosen last
+            ini = os.path.abspath(self.args.ini)
+            ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "variant", variant, ini)
+            ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "ctx", str(ctx), ini)
 
     def render(self, req):
-        kw = {"messages": req["messages"], "add_generation_prompt": True}
+        kw = {"messages": _template_messages(req["messages"]), "add_generation_prompt": True}
         if req.get("tools"):
             kw["tools"] = req["tools"]
         eff = req.get("reasoning_effort")
@@ -284,9 +476,107 @@ class Server:
         return finish, fed, n, (t1 - t0, t2 - t1)
 
 
+# Under paddock.exe the GUI and /api answer only the app window, which holds the key (PADDOCK_TOKEN) as a cookie.
+# These stay open to anyone on this PC: the launcher's health check and the OpenAI-compatible API.
+OPEN_PATHS = ("/health", "/models", "/completions", "/chat/completions", "/stats")
+BLOCKED_PAGE = """<!doctype html><html lang="it"><meta charset="utf-8"><title>paddock</title>
+<body style="background:#0c0c0d;color:#ececee;font:15px 'Segoe UI',sans-serif;display:grid;place-items:center;height:90vh">
+<div style="max-width:420px"><h2 style="font-weight:600">paddock si usa dalla sua app</h2>
+<p style="color:#9a9aa0;line-height:1.5">Questa pagina non si apre nel browser. Avvia <b>paddock.exe</b>, oppure fai clic
+sulla sua icona vicino all'orologio.</p></div></body></html>"""
+
+
+FW_RULE = "paddock (rete locale)"
 def make_handler(srv):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def _lan_gate(self):
+            """The LAN port lets in a device with paddock's certificate (checked by TLS against paddock's authority)
+            or with a session opened by signing a challenge with its key. Anything else gets the door page."""
+            try:
+                dev = srv.lan.device_of(self.connection.getpeercert(binary_form=True))
+            except (ValueError, OSError):
+                dev = None
+            if dev is None:
+                try:
+                    c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+                    dev = srv.lan.device_of_session(c["paddock_lan"].value) if "paddock_lan" in c else None
+                except http.cookies.CookieError:
+                    dev = None
+            if dev is not None:
+                return True
+            p = self.path.split("?")[0]
+            req = {}
+            if self.command == "POST":
+                try:
+                    req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0") or 0)) or b"{}")
+                except ValueError:
+                    req = {}
+            if p == "/api/lan/challenge":
+                n = srv.lan.challenge()
+                return self._json(200 if n else 429, {"nonce": n}) and False
+            if p == "/api/lan/pair" and self.command == "POST":
+                d = srv.lan.pair(str(req.get("code", "")), str(req.get("pub", "")))
+                return self._json(200 if d else 403, {"id": d["id"]} if d else {"error": {"message": "link scaduto"}}) and False
+            if p == "/api/lan/signin" and self.command == "POST":
+                tok = srv.lan.sign_in(str(req.get("id", "")), str(req.get("nonce", "")), str(req.get("sig", "")))
+                if not tok:
+                    return self._json(403, {"error": {"message": "firma non valida"}}) and False
+                b = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Set-Cookie", "paddock_lan=%s; Path=/; Max-Age=%d; Secure; HttpOnly; SameSite=Strict"
+                                 % (tok, q4lan.SESSION_HOURS * 3600))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return False
+            if p.startswith("/api/"):
+                return self._json(403, {"error": {"message": "dispositivo non abbinato"}}) and False
+            with open(os.path.join(HERE, "ui", "lan.html"), "rb") as f:
+                b = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return False
+
+        def _gate(self):
+            """True if the request may go on; otherwise it has been answered already."""
+            if getattr(self.server, "lan", False):
+                return self._lan_gate()
+            key = srv.token
+            p = self.path.split("?")[0].rstrip("/") or "/"
+            if not key or p in OPEN_PATHS or p.startswith("/v1/"):
+                return True
+            try:
+                c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            except http.cookies.CookieError:
+                c = {}
+            if "paddock_token" in c and hmac.compare_digest(c["paddock_token"].value, key):
+                return True
+            k = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("k") or [""])[0]
+            if self.command == "GET" and p == "/" and k and hmac.compare_digest(k, key):
+                self.send_response(303)          # the window's first visit: the key becomes a cookie
+                self.send_header("Set-Cookie", "paddock_token=%s; Path=/; HttpOnly; SameSite=Strict" % key)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            if self.command == "POST":               # the body must be read, or the connection stalls
+                self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+            if p.startswith("/api/"):
+                return self._json(403, {"error": {"message": "paddock risponde solo alla sua app"}}) and False
+            b = BLOCKED_PAGE.encode()
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return False
 
         def log_message(self, fmt, *a):
             if srv.args.verbose:
@@ -335,15 +625,18 @@ def make_handler(srv):
             self.wfile.write(b)
 
         def do_GET(self):
+            if not self._gate():
+                return
             p = self.path.split("?")[0]
             if p in ("/", "/index.html"):
                 return self._static("index.html", "text/html; charset=utf-8")
             if p == "/api/info":
                 return self._json(200, dict(srv.agent.info(), **{
-                    "model": srv.model_name, "ctx": srv.args.ctx, "mtp": srv.engine.mtp,
+                    "model": srv.model_name, "ctx": srv.args.ctx, "ctx_choices": CTX_CHOICES, "mtp": srv.engine.mtp,
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
-                    "sched": srv.sched.status(), "kv_cache": srv.cache.info() if srv.cache else None}))
+                    "sched": srv.sched.status(), "kv_cache": srv.cache.info() if srv.cache else None,
+                    "voice": srv.voice.info() if srv.voice else {"available": False}}))
             if p == "/api/events":
                 q = urllib.parse.parse_qs(self.path.partition("?")[2])
                 sid = (q.get("session") or [""])[0]
@@ -363,6 +656,25 @@ def make_handler(srv):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
                 return
+            if p == "/api/lan":
+                if not srv.lan:
+                    return self._json(200, {"available": False})
+                return self._json(200, dict(srv.lan.info(), available=True, firewall=srv.firewall_open(),
+                                            here=bool(getattr(self.server, "lan", False))))
+            if p.startswith("/api/lan/profile/"):     # a new device's profile, downloaded once
+                item = srv.profiles.pop(p.rsplit("/", 1)[1], None)
+                if not item or item[2] < time.time():
+                    return self._json(404, {"error": {"message": "profilo scaduto: creane un altro"}})
+                fn = re.sub(r"[^\w-]+", "-", item[0]).strip("-") or "dispositivo"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-apple-aspen-config")
+                self.send_header("Content-Disposition", 'attachment; filename="paddock-%s.mobileconfig"' % fn)
+                self.send_header("Content-Length", str(len(item[1])))
+                self.end_headers()
+                self.wfile.write(item[1])
+                return
+            if p == "/api/envs":
+                return self._json(200, {"envs": srv.agent.envs()})
             if p == "/api/sessions":
                 return self._json(200, {"sessions": srv.agent.list()})
             if p.startswith("/api/sessions/"):
@@ -381,6 +693,18 @@ def make_handler(srv):
             self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
+            if not self._gate():
+                return
+            if self.path.split("?")[0] == "/api/transcribe":       # the body is the recorded audio
+                n = int(self.headers.get("Content-Length", "0"))
+                audio = self.rfile.read(n)
+                if not srv.voice or not srv.voice.path:
+                    return self._json(400, {"error": {"message": "trascrizione non disponibile: manca il modello Whisper"}})
+                lang = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("lang") or ["it"])[0]
+                try:
+                    return self._json(200, srv.voice.transcribe(audio, lang))
+                except Exception as ex:  # noqa: BLE001
+                    return self._json(500, {"error": {"message": str(ex)}})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(n) or b"{}")
@@ -406,7 +730,7 @@ def make_handler(srv):
             rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
             created = int(time.time())
             stream = bool(req.get("stream"))
-            with srv.sched.use(q4sched.INTERACTIVE, "API"), srv.engine.lock:
+            with srv.sched.use(q4sched.INTERACTIVE, "API"), srv.engine.lock, _V1Log(srv, ids, req):
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -428,11 +752,23 @@ def make_handler(srv):
                                 "choices": [{"index": 0, "text": delta.get("content", ""), "finish_reason": finish}]}
                     if chat:
                         sse(chunk({"role": "assistant", "content": ""}))
+                    split = ToolSplit(lambda s: sse(chunk({"content": s}))) if chat and req.get("tools") else None
 
                     def emit(kind, s):
-                        sse(chunk({"reasoning_content": s} if kind == "reasoning" else {"content": s}))
+                        if kind == "reasoning":
+                            sse(chunk({"reasoning_content": s}))
+                        elif split:
+                            split.feed(s)
+                        else:
+                            sse(chunk({"content": s}))
                     try:
                         finish, fed, ng, tm = srv.generate(ids, req, emit)
+                        if split:
+                            calls = _openai_calls(split.close(), req.get("tools"))
+                            for k, tc in enumerate(calls):
+                                sse(chunk({"tool_calls": [dict(tc, index=k)]}))
+                            if calls:
+                                finish = "tool_calls"
                     except (BrokenPipeError, ConnectionResetError):
                         return
                     except ValueError as ex:
@@ -453,8 +789,16 @@ def make_handler(srv):
                     usage = {"prompt_tokens": len(ids), "completion_tokens": ng, "total_tokens": len(ids) + ng}
                     timing = {"prompt_fed": fed, "prompt_s": round(tm[0], 3), "gen_s": round(tm[1], 3),
                               "gen_tok_s": round(ng / tm[1], 2) if tm[1] > 0 else None}
+                    calls = []
+                    if chat and req.get("tools") and TOOL_OPEN in content:
+                        i = content.find(TOOL_OPEN)
+                        calls = _openai_calls(content[i:], req["tools"])
+                        if calls:
+                            content, finish = content[:i].rstrip(), "tool_calls"
                     if chat:
-                        msg = {"role": "assistant", "content": content}
+                        msg = {"role": "assistant", "content": content or (None if calls else "")}
+                        if calls:
+                            msg["tool_calls"] = calls
                         if parts["reasoning"]:
                             msg["reasoning_content"] = "".join(parts["reasoning"])
                         body = {"id": rid, "object": "chat.completion", "created": created, "model": srv.model_name,
@@ -467,6 +811,33 @@ def make_handler(srv):
             ag = srv.agent
             if path == "/api/approve":
                 return self._json(200, {"ok": ag.approve(str(req.get("id", "")), req.get("allow"))})
+            if path.startswith("/api/lan") and not srv.lan:
+                return self._json(400, {"error": {"message": "accesso dalla rete locale non disponibile"}})
+            if path == "/api/lan":                # on/off
+                ok = srv.lan.set_enabled(bool(req.get("enabled")), srv.handler)
+                return self._json(200 if ok else 500, dict(srv.lan.info(), firewall=srv.firewall_open()))
+            if path == "/api/lan/pairing":        # a one-time link that pairs a new device (its browser makes the key)
+                code, links = srv.lan.new_pairing(str(req.get("name", "")))
+                return self._json(200, {"links": links, "qr": q4qr.svg(links[0]), "minutes": q4lan.PAIR_MINUTES})
+            if path == "/api/lan/device":         # a new device: its profile can be downloaded once, for 10 minutes
+                did, prof = srv.lan.add_device(str(req.get("name", "")))
+                k = uuid.uuid4().hex
+                srv.profiles[k] = (str(req.get("name", "")) or "dispositivo", prof, time.time() + 600)
+                return self._json(200, {"id": did, "download": "/api/lan/profile/" + k})
+            if path == "/api/lan/revoke":
+                srv.lan.revoke(str(req.get("id", "")))
+                return self._json(200, srv.lan.info())
+            if path == "/api/lan/firewall":
+                if getattr(self.server, "lan", False):
+                    return self._json(400, {"error": {"message": "la porta del firewall si apre dal PC"}})
+                srv.open_firewall()
+                return self._json(200, {"ok": True})
+            if path == "/api/voice/warm":         # the microphone started: load Whisper while the user speaks
+                if srv.voice:
+                    srv.voice.warm()
+                return self._json(200, {"ok": bool(srv.voice and srv.voice.path)})
+            if path == "/api/unqueue":
+                return self._json(200, {"queued": ag.unqueue(str(req.get("session", "")), str(req.get("id", "")))})
             if path == "/api/stop":
                 return self._json(200, {"ok": ag.stop(str(req.get("session", "")))})
             if path == "/api/delete":
@@ -484,6 +855,42 @@ def make_handler(srv):
                     return self._json(200, {"ok": True, "variant": srv.variant, "seconds": round(time.time() - t0, 1)})
                 except Exception as ex:  # noqa: BLE001
                     return self._json(500, {"error": {"message": "%s: %s" % (type(ex).__name__, ex)}})
+            if path == "/api/ctx":
+                try:
+                    n = int(req.get("ctx", 0))
+                except (TypeError, ValueError):
+                    n = 0
+                if n not in CTX_CHOICES:
+                    return self._json(400, {"error": {"message": "contesto non valido: scegli fra " + ", ".join(map(str, CTX_CHOICES))}})
+                try:
+                    t0 = time.time()
+                    srv.set_ctx(n)            # waits its turn in the scheduler queue
+                    return self._json(200, {"ok": True, "ctx": srv.args.ctx, "seconds": round(time.time() - t0, 1)})
+                except Exception as ex:  # noqa: BLE001
+                    return self._json(500, {"error": {"message": "%s: %s" % (type(ex).__name__, ex)}})
+            if path == "/api/session":          # settings of an existing chat, also while it works
+                s = ag.get(str(req.get("session", "")))
+                if s is None:
+                    return self._json(404, {"error": {"message": "no such session"}})
+                ag.update_settings(s, effort=req.get("effort"), approval=req.get("approval"), env=req.get("env"))
+                return self._json(200, ag.session_json(s))
+            if path == "/api/envs/save":
+                try:
+                    return self._json(200, {"env": ag.env_save(req), "envs": ag.envs()})
+                except ValueError as ex:
+                    return self._json(400, {"error": {"message": str(ex)}})
+            if path == "/api/envs/delete":
+                try:
+                    ag.env_delete(str(req.get("id", "")))
+                except ValueError as ex:
+                    return self._json(400, {"error": {"message": str(ex)}})
+                return self._json(200, {"envs": ag.envs()})
+            if path == "/api/pick_folder":       # the native folder dialog, on this PC
+                return self._json(200, {"path": pick_folder(str(req.get("initial") or ""))})
+            if path == "/api/shutdown":
+                self._json(200, {"ok": True})
+                threading.Timer(0.3, lambda: os._exit(0)).start()
+                return None
             if path == "/api/idle_compact":
                 ag.idle_compact = bool(req.get("on"))
                 return self._json(200, {"ok": True, "on": ag.idle_compact})
@@ -497,18 +904,48 @@ def make_handler(srv):
             if s is None:
                 mode = req.get("mode") if req.get("mode") in ("agent", "team") else "chat"
                 effort = req.get("effort") if req.get("effort") in ("off", "low", "high", "xhigh") else "off"
-                ws = req.get("workspace") or ag.workspace
-                if not os.path.isdir(ws):
-                    return self._json(400, {"error": {"message": "la cartella di lavoro non esiste: " + ws}})
-                s = q4agent.Session(mode, effort, os.path.abspath(ws))
+                env = ag.env_get(str(req.get("env") or "default"))
+                folders = [f for f in env["folders"] if os.path.isdir(f)]
+                if req.get("workspace") and not req.get("env"):       # old clients: one folder
+                    folders = [os.path.abspath(req["workspace"])]
+                if not folders or not os.path.isdir(folders[0]):
+                    return self._json(400, {"error": {"message": "la cartella del progetto non esiste: " + (folders[0] if folders else "?")}})
+                s = q4agent.Session(mode, effort, folders[0])
+                s.env, s.folders = env["id"], folders
+                if req.get("approval") in ("ask", "edits", "auto"):
+                    s.approval = req["approval"]
+            if req.get("steer") and sid:       # into the chat's current run, which changes course at once
+                st_ = ag.steer(s, msg)
+                if st_ is not None:
+                    return self._json(200, {"session": s.id, "steering": st_})
+            if (req.get("queue") or req.get("steer")) and sid:   # behind the current run; at once if idle
+                q = ag.enqueue(s, msg)
+                if q is not None:
+                    return self._json(200, {"session": s.id, "queued": q})
             try:
-                ag.start(s, msg, auto_approve=bool(req.get("auto_approve")),
+                ag.start(s, msg, auto_approve=(bool(req["auto_approve"]) if "auto_approve" in req else None),
                          temperature=float(req.get("temperature", 0.6)), max_tokens=int(req.get("max_tokens", 4096)))
             except ValueError as ex:
                 return self._json(409, {"error": {"message": str(ex)}})
             return self._json(200, {"session": s.id, "mode": s.mode, "effort": s.effort, "workspace": s.workspace,
-                                    "title": s.title})
+                                    "title": s.title, "approval": s.approval, "env": s.env, "folders": s.folders})
     return H
+
+
+def pick_folder(initial=""):
+    """Shows the Windows folder dialog (in a child process, so that Tk stays out of the server's threads) and
+    returns the chosen folder, or None."""
+    code = ("import sys, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+            "p = filedialog.askdirectory(parent=r, title='paddock: cartella del progetto', initialdir=sys.argv[1] or None, mustexist=True)\n"
+            "sys.stdout.write(p or '')\n")
+    try:
+        out = subprocess.run([sys.executable, "-c", code, initial], capture_output=True, timeout=600,
+                             encoding="utf-8").stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.path.normpath(out) if out else None
 
 
 def main():
@@ -522,6 +959,10 @@ def main():
     ap.add_argument("--expert-stats", default=os.path.join(HERE, "..", "work", "route_stats.bin"))
     ap.add_argument("--vram-reserve", type=int, default=0, help="MB of VRAM left free after the expert cache (0: 640)")
     ap.add_argument("--override", default=None, help="overlay GGUF(s) replacing same-named tensors (';'-separated), e.g. an uncensored variant from gguf_overlay.py")
+    ap.add_argument("--experts", type=int, default=1100,
+                    help="routed experts kept in VRAM, the most used first (-1: as many as fit). 1100 is the smallest cache "
+                         "that measured (alternating A/B, 12 steady runs each) at least the decode speed of the old engine: "
+                         "48.7 against 47.7 tok/s; 853 was ~1 tok/s slower. Each 100 experts cost ~170 MB of VRAM")
     ap.add_argument("--mtp", action="store_true", help="MTP speculative decoding (same output; faster only where drafts are cheap)")
     ap.add_argument("--name", default=None)
     ap.add_argument("--workspace", default=os.getcwd(), help="default folder of the GUI agent's tools")
@@ -535,22 +976,37 @@ def main():
     ap.add_argument("--mcp-config", default=os.path.join(os.path.expanduser("~"), ".paddock", "mcp.json"),
                     help="MCP servers for the agent, in Claude Desktop's format ({\"mcpServers\": {...}})")
     ap.add_argument("--skills", action="append",
-                    help="extra folder of skills (folders with a SKILL.md); repeatable. Always searched: "
-                         "<workspace>/.paddock/skills and ~/.paddock/skills")
+                    help="extra folder of skills (folders with a SKILL.md); repeatable. Always read: "
+                         "<workspace>/.paddock/skills and the list in ~/.paddock/skills.json")
     ap.add_argument("--kv-cache", default=os.path.join(os.path.expanduser("~"), ".paddock", "kv"),
                     help="folder of the engine state cache: conversations the engine switches away from are saved "
                          "here and restored instead of being read again")
     ap.add_argument("--kv-cache-gb", type=float, default=6.0, help="size limit of the state cache (0 turns it off)")
+    ap.add_argument("--lan-dir", default=q4lan.DEFAULT_DIR,
+                    help="folder of the LAN access (certificates, devices; '' turns it off): see q4lan.py")
+    ap.add_argument("--ini", default=None, help="paddock.ini of the launcher: the server writes variant= there after a switch")
+    ap.add_argument("--whisper",default=q4voice.DEFAULT_MODEL,
+                    help="Whisper model for the GUI microphone: a folder or a Hugging Face id already downloaded ('' turns it off)")
     ap.add_argument("--idle-compact", type=float, default=120,
                     help="seconds without engine work after which big chats are compacted in the background (0: never)")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     if args.mtp:
         os.environ["Q4E_MTP"] = "1"
+    if args.experts >= 0 and "Q4E_EXPERTS" not in os.environ:
+        os.environ["Q4E_EXPERTS"] = str(args.experts)
     if args.expert_stats and not os.path.exists(args.expert_stats):
         args.expert_stats = None
+    token = os.environ.pop("PADDOCK_TOKEN", "")     # popped: the agent's commands and MCP servers never see it
     srv = Server(args)
-    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(srv))
+    srv.token = token
+    srv.handler = make_handler(srv)
+    httpd = ThreadingHTTPServer((args.host, args.port), srv.handler)
+    if srv.lan and srv.lan.conf.get("enabled"):
+        if srv.lan.start(srv.handler):
+            print("q4server: LAN access on " + ", ".join(srv.lan.info()["addresses"]), flush=True)
+        else:
+            print("q4server: LAN access not started: " + str(srv.lan.error), flush=True)
     print(f"q4server: {srv.model_name} on http://{args.host}:{args.port}/v1", flush=True)
     print(f"q4server: GUI on http://{args.host}:{args.port}/  (agent workspace: {srv.agent.workspace})", flush=True)
     httpd.serve_forever()

@@ -115,6 +115,13 @@ _COMMON_RULES = (
     "exactly once in the current file, otherwise edit fails for safety. To insert text, use an exact unique anchor "
     "as old and the anchor plus the added text as new.\n"
     "- shell runs PowerShell (not bash) with the workspace as the current directory.\n"
+    "- Before building a tool yourself (a port scanner, a downloader, a converter), check with Get-Command whether "
+    "the program made for the job is already installed (for example nmap, git, ffmpeg, 7z, curl.exe) and use it.\n"
+    "- shell is not the only way: for complex work (parsing, data analysis, network protocols, cryptography, "
+    "scraping, automation, anything past a short command), write a Python script with write and run it with "
+    "shell (python script.py). Use the state-of-the-art library made for that task (for example httpx or "
+    "requests, BeautifulSoup or lxml, pandas, cryptography, paramiko, Pillow, openpyxl) rather than "
+    "reimplementing it; if it is missing, install it with pip in a .venv inside the workspace.\n"
     "- The Windows tools (system_info, processes, windows_list, window_action, clipboard_*, registry_read, "
     "open_item, event_log, notify, now) call the Win32 API directly: prefer them to shell for those tasks.\n"
     "- Some tools ask the user for approval; if the user denies one, do not retry it.\n"
@@ -134,12 +141,6 @@ AGENT_SYSTEM = (
     "- start_team starts a whole team (a lead plus workers) on a goal. Use it when the user asks for a team or a "
     "squadra, or for large work with several parts (for example code, tests and review).\n"
     "- Tools named mcp__<server>__<tool> come from MCP servers the user configured.\n"
-)
-
-SKILLS_SECTION = (
-    "\n# Skills\n\n"
-    "Skills are instructions for specific tasks. When a task matches a skill, call skill with its name first "
-    "and follow what it says.\n\n{list}\n"
 )
 
 LEAD_SYSTEM = (
@@ -367,6 +368,35 @@ class Tools:
 
 
 
+FAIL_WINDOW, FAIL_LIMIT = 8, 4   # failed tool calls among the last ones before the harness asks for another approach
+CHECK_EVERY = 10          # tool steps between two checkpoints
+FAIL_NOTE = (
+    "[paddock harness: %d of the last %d tool calls failed. Do not try another variation of the same thing. In one "
+    "line, say why this approach keeps failing; then either switch to a really different approach, or stop "
+    "calling tools and tell the user what blocks you and what you propose.]"
+)
+CHECK_NOTE = (
+    "[paddock harness: checkpoint after %d tool steps. Before any other call, write in two or three lines what "
+    "the last %d steps established that is new and useful for the user's goal. If they established nothing new, "
+    "you are going in circles: stop calling tools and report what you tried, what you found and what you "
+    "propose.]"
+)
+LAST_STEP_NOTE = (
+    "[paddock harness: that was the last tool step allowed for this message (%d). Do not call tools any more. "
+    "Write your report now, in the user's language: what you did, what you found (with exact names, paths and "
+    "values), what failed or was ruled out and why, and the next steps you propose.]"
+)
+_FAILED_OUT = re.compile(
+    r"\[exit code [1-9]\d*\]|\[timed out after|Traceback \(most recent call last\)|"
+    r"\[stderr\][\s\S]*(In riga:\d+ car:\d+|At line:\d+ char:\d+|\bERROR\b|Exception|Errno|non (è )?riconosciuto|"
+    r"is not recognized)")
+
+
+def _looks_failed(name, out):
+    """A shell call can end with exit code 0 and an error on stderr (PowerShell 5.1 does it often)."""
+    return name == "shell" and bool(_FAILED_OUT.search(out or ""))
+
+
 COMPACT_PROMPT = (
     "[Internal context compaction request from the harness. This is not a user request.]\n"
     "The conversation above is about to be replaced by a summary, to free context. The system prompt stays. "
@@ -374,6 +404,8 @@ COMPACT_PROMPT = (
     "- the user's requests and goals, the current one first, with the constraints they gave;\n"
     "- what has been done: files read, created or changed (exact paths), commands run and their results, "
     "key findings and numbers;\n"
+    "- files already downloaded or generated (exact paths), so they are not fetched or made again;\n"
+    "- what was tried and ruled out (dead ends), each with the reason, so it is not tried again;\n"
     "- decisions taken and why; errors met and how they were solved;\n"
     "- the current state and the next steps still pending.\n"
     "Do not invent facts. Do not continue the task and do not call tools. Write in the user's language. "
@@ -381,7 +413,8 @@ COMPACT_PROMPT = (
 )
 SUMMARY_MESSAGE = (
     "[This conversation was compacted to free context. The summary below replaces everything said before it; "
-    "the earlier messages are no longer visible. Re-read files when exact content is needed.]\n\n"
+    "the earlier messages are no longer visible. Re-read files when exact content is needed. Do not redo what "
+    "the summary says was already done, downloaded or ruled out.]\n\n"
     "<summary>\n{summary}\n</summary>{current}"
 )
 GOAL_START = (
@@ -407,6 +440,12 @@ VERIFY_TASK = (
     "then explain briefly."
 )
 
+TOOL_CONTINUE = 3                 # continuations of a tool call cut by the token limit (a long write)
+BAD_CALL_RETRIES = 2              # malformed tool calls in a row sent back to the model before the work ends
+BAD_CALL_NOTE = ("[harness] Your last tool call could not be read: it was cut off or not in the required format, "
+                 "so nothing was run. Write it again. Keep each call short: write a long file in parts "
+                 "(write the first part, then add the rest with edit).")
+LENGTH_CONTINUE = 2               # continuations of a generation cut by the token limit (the last closes reasoning)
 AUTO_COMPACT_PERCENT = 0.85      # as ds4-agent: compact when the context is 85% full...
 AUTO_COMPACT_MIN_FREE = 8192     # ...or when fewer than min(8192, ctx/8) tokens are free
 IDLE_COMPACT_AFTER = 120         # seconds without engine work before idle compaction
@@ -439,6 +478,10 @@ class Session:
         self.open = True
         self.goal = None         # {"text", "status", "rounds", "max_rounds", "evidence"}
         self.compacted_len = 0   # token count right after the last compaction
+        self.approval = "ask"    # ask: every action that changes something; edits: files are free; auto: nothing
+        self.env = "default"     # environment id: its folders are the session's project folders
+        self.folders = [workspace]
+        self.notes = []          # system notes for the model, put before the next user turn (settings changed)
         self.created = self.updated = time.time()
 
     def kind(self):
@@ -448,6 +491,7 @@ class Session:
         return {"id": self.id, "mode": self.mode, "effort": self.effort, "workspace": self.workspace,
                 "title": self.title, "tokens": self.tokens, "items": self.items, "board": self.board,
                 "tools": self.tools, "open": self.open, "goal": self.goal, "compacted_len": self.compacted_len,
+                "approval": self.approval, "env": self.env, "folders": self.folders, "notes": self.notes,
                 "created": self.created, "updated": self.updated}
 
     @classmethod
@@ -459,6 +503,10 @@ class Session:
         s.open = d.get("open", True)
         s.goal = d.get("goal")
         s.compacted_len = d.get("compacted_len", 0)
+        s.approval = d.get("approval", "ask")
+        s.env = d.get("env", "default")
+        s.folders = d.get("folders") or [s.workspace]
+        s.notes = d.get("notes", [])
         s.created, s.updated = d.get("created", time.time()), d.get("updated", time.time())
         return s
 
@@ -475,6 +523,9 @@ class Run:
         self.state = "starting"       # queued, working, tool, approval, done
         self.queue_pos = 0
         self.base = 0                 # len(session.items) when the run started: its own items come after
+        self.steer = []               # steering messages not yet taken into the conversation
+        self.steer_evt = threading.Event()
+        self.closing = False          # the loop has ended: a new message goes to the queue instead
 
     def emit(self, d):
         with self.cv:
@@ -523,6 +574,7 @@ class Agent:
         self.lock = threading.Lock()
         self.approvals = {}       # call_id -> [Event, allowed]
         self.roots = {}           # session id -> root Conv (keeps last_read across turns)
+        self.pending = {}         # session id -> messages queued behind its run: [{"id", "text"}]
         self.mcp = q4mcp.Manager(mcp_config)
         self.skill_dirs = list(skill_dirs)
         self.idle_compact = True
@@ -536,7 +588,7 @@ class Agent:
 
     def _conv(self, kind, effort, workspace, readonly=False, aid="", role="", tokens=None):
         skills = q4skills.find(workspace, self.skill_dirs) if kind != "chat" else {}
-        tools = toolset(kind, readonly, self._mcp_names(), bool(skills)) if kind != "chat" else []
+        tools = toolset(kind, readonly, self._mcp_names()) if kind != "chat" else []   # skills: only with /name
         c = Conv(kind, effort, workspace, tools, aid=aid, role=role, tokens=tokens)
         c.skills = skills
         return c
@@ -558,9 +610,6 @@ class Agent:
         return name in NEEDS_APPROVAL
 
     def _system(self, c, text):
-        if c.skills and "skill" in c.tools:
-            text += SKILLS_SECTION.format(list="\n".join(
-                "- %s: %s" % (k, v["description"] or "(no description)") for k, v in c.skills.items()))
         return text
 
     def info(self):
@@ -568,7 +617,99 @@ class Agent:
                 "skills": [{"name": k, "description": v["description"], "path": v["path"]}
                            for k, v in q4skills.find(self.workspace, self.skill_dirs).items()],
                 "skill_dirs": q4skills.dirs(self.workspace, self.skill_dirs),
+                "skill_index": q4skills.INDEX,
                 "idle_compact": bool(self.idle_compact), "idle_after": self.idle_after}
+
+    # ---- environments: named sets of project folders; a chat belongs to one ----
+    def _env_file(self):
+        return os.path.join(self.store, "environments.json")
+
+    def envs(self):
+        with self.lock:
+            try:
+                with open(self._env_file(), encoding="utf-8") as f:
+                    envs = json.load(f)
+            except (OSError, ValueError):
+                envs = []
+            if not any(e.get("id") == "default" for e in envs):
+                envs.insert(0, {"id": "default", "name": "Predefinito", "folders": [self.workspace]})
+            return envs
+
+    def env_get(self, eid):
+        envs = self.envs()
+        return next((e for e in envs if e["id"] == eid), envs[0])
+
+    def _env_write(self, envs):
+        tmp = self._env_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(envs, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self._env_file())
+
+    def env_save(self, d):
+        """Creates or updates an environment: {id?, name, folders}. The first folder is the main one."""
+        name = str(d.get("name") or "").strip()[:60] or "Ambiente"
+        folders, seen = [], set()
+        for f in d.get("folders") or []:
+            f = os.path.abspath(os.path.expandvars(str(f).strip().strip('"')))
+            if not os.path.isdir(f):
+                raise ValueError("la cartella non esiste: " + f)
+            if f.lower() not in seen:
+                seen.add(f.lower())
+                folders.append(f)
+        if not folders:
+            raise ValueError("un ambiente ha almeno una cartella")
+        envs = self.envs()
+        eid = d.get("id") or uuid.uuid4().hex[:8]
+        e = next((x for x in envs if x["id"] == eid), None)
+        if e is None:
+            e = {"id": eid}
+            envs.append(e)
+        e["name"], e["folders"] = name, folders
+        with self.lock:
+            self._env_write(envs)
+        return e
+
+    def env_delete(self, eid):
+        if eid == "default":
+            raise ValueError("l'ambiente predefinito non si può eliminare")
+        envs = [e for e in self.envs() if e["id"] != eid]
+        with self.lock:
+            self._env_write(envs)
+
+    def _sync_env(self, s, c=None):
+        """Brings the session's folders in line with its environment; tells the model when they change."""
+        e = self.env_get(s.env)
+        s.env = e["id"]
+        if e["folders"] != s.folders:
+            s.folders = list(e["folders"])
+            s.workspace = s.folders[0]
+            if s.tokens or (c is not None and c.tokens):
+                s.notes.append(self._folders_note(s, changed=True))
+        if c is not None:
+            c.workspace = s.workspace
+
+    def _folders_note(self, s, changed=False):
+        head = "The user changed the project folders." if changed else "Project folders of this conversation:"
+        lines = ["- %s%s" % (f, " (main folder: tools start here)" if i == 0 else "") for i, f in enumerate(s.folders)]
+        return head + "\n" + "\n".join(lines) + "\nAbsolute paths work in every one of them."
+
+    def update_settings(self, s, effort=None, approval=None, env=None):
+        """Settings changed while the chat exists, also while it is working: the approval mode applies at once,
+        the reasoning effort from the next assistant turn, the folders from the next user turn."""
+        c = self.roots.get(s.id)
+        if approval in ("ask", "edits", "auto"):
+            s.approval = approval
+        if effort in ("off", "low", "high", "xhigh") and effort != s.effort:
+            s.effort = effort
+            if c is not None:
+                c.effort = effort
+            if s.tokens or (c is not None and c.tokens):
+                s.notes.append("Reasoning effort is set to %s." % effort)
+        if env:
+            s.env = env
+            self._sync_env(s, c)
+        if not (self.runs.get(s.id) and not self.runs[s.id].done) and os.path.exists(self._file(s.id)):
+            self.save(s)
 
     # ---- sessions ----
     def _file(self, sid):
@@ -601,32 +742,120 @@ class Agent:
         if r and not r.done:
             d["items"] = d["items"][:r.base]
         d.update(self.state_of(s.id))
+        d["queued"] = self.pending_of(s.id)
         return d
 
     def state_of(self, sid):
         r = self.runs.get(sid)
+        n = len(self.pending.get(sid, ()))
         if not r or r.done:
-            return {"state": "idle", "queue_pos": 0}
-        return {"state": r.state, "queue_pos": r.queue_pos}
+            return {"state": "idle", "queue_pos": 0, "pending": n}
+        return {"state": r.state, "queue_pos": r.queue_pos, "pending": n}
+
+    def pending_of(self, sid):
+        return [dict(m) for m in self.pending.get(sid, ())]
+
+    def enqueue(self, s, text):
+        """Queues a message behind the chat's active run; it starts when the run ends. Returns the queue, or
+        None if the chat is not working (then the caller starts the message at once)."""
+        with self.lock:
+            r = self.runs.get(s.id)
+            if not r or r.done:
+                return None
+            self.pending.setdefault(s.id, []).append({"id": uuid.uuid4().hex[:10], "text": text})
+            return self.pending_of(s.id)
+
+    def steer(self, s, text):
+        """Sends a message into the chat's active run: it interrupts the answer being written (or waits for the tool
+        that is running) and joins the conversation at once, so the model changes course without starting over.
+        Returns the messages still waiting to be taken in, or None if the chat is not working."""
+        with self.lock:
+            r = self.runs.get(s.id)
+            if not r or r.done or r.closing or r.cancel.is_set():
+                return None
+            r.steer.append({"id": uuid.uuid4().hex[:10], "text": text})
+            r.steer_evt.set()
+            return [dict(m) for m in r.steer]
+
+    def _take_steer(self, s, c, emit, opts):
+        """Moves the waiting steering messages into the root conversation as user turns, between the turn that
+        was being written and a new assistant turn. Returns True if there were any."""
+        r = opts.get("run")
+        if r is None or c is not self.roots.get(s.id):
+            return False
+        with self.lock:
+            msgs, r.steer = r.steer, []
+            r.steer_evt.clear()
+        if not msgs:
+            return False
+        ao = self._assistant_open(c)
+        if len(c.tokens) >= len(ao) and c.tokens[-len(ao):] == ao:
+            c.tokens = c.tokens[:-len(ao)]         # an assistant turn opened after tool results, still empty
+        elif c.open:
+            c.tokens = c.tokens + self._close_assistant()
+        for m in msgs:
+            emit({"type": "user", "text": m["text"], "steer": True})
+            c.tokens = c.tokens + self._user_turn(m["text"])
+        c.tokens = c.tokens + ao
+        c.open = True
+        return True
+
+    def unqueue(self, sid, mid):
+        with self.lock:
+            q = self.pending.get(sid, [])
+            self.pending[sid] = [m for m in q if m["id"] != mid]
+            return self.pending_of(sid)
+
+    def _next_queued(self, s, r, temperature=0.6, max_tokens=4096):
+        """Starts the first queued message once a run ends; a run the user stopped leaves the queue waiting."""
+        if r.cancel.is_set():
+            return
+        with self.lock:
+            q = self.pending.get(s.id)
+            if not q:
+                return
+            m = q.pop(0)
+        try:
+            self.start(s, m["text"], None, temperature, max_tokens)
+        except ValueError:
+            with self.lock:
+                self.pending.setdefault(s.id, []).insert(0, m)
 
     def list(self):
+        """The saved chats, newest first. A file is parsed again only when it changed (the GUI asks every few
+        seconds, from the process that also drives generation)."""
         out, seen = [], set()
+        cache = self.__dict__.setdefault("_list_cache", {})       # file name -> (stat key, summary)
+        names = set()
         for fn in os.listdir(self.store):
-            if not fn.endswith(".json"):
+            if not fn.endswith(".json") or fn == "environments.json":
                 continue
+            names.add(fn)
+            path = os.path.join(self.store, fn)
             try:
-                with open(os.path.join(self.store, fn), encoding="utf-8") as f:
-                    d = json.load(f)
-                g = d.get("goal") or {}
-                seen.add(d["id"])
-                out.append(dict(self.state_of(d["id"]), id=d["id"], title=d.get("title") or "(senza titolo)",
+                st = os.stat(path)
+                key = (st.st_mtime_ns, st.st_size)
+                hit = cache.get(fn)
+                if hit and hit[0] == key:
+                    summ = hit[1]
+                else:
+                    with open(path, encoding="utf-8") as f:
+                        d = json.load(f)
+                    g = d.get("goal") or {}
+                    summ = dict(id=d["id"], env=d.get("env", "default"), title=d.get("title") or "(senza titolo)",
                                 mode=d["mode"], updated=d.get("updated", 0), tokens=len(d.get("tokens", [])),
-                                goal=g.get("status") if g else None))
+                                goal=g.get("status") if g else None)
+                    cache[fn] = (key, summ)
+                seen.add(summ["id"])
+                out.append(dict(self.state_of(summ["id"]), **summ))
             except Exception:  # noqa: BLE001
                 continue
+        for fn in list(cache):
+            if fn not in names:
+                del cache[fn]
         for sid, s in list(self.sessions.items()):     # a new chat whose first turn is still running
             if sid not in seen and sid in self.runs:
-                out.append(dict(self.state_of(sid), id=sid, title=s.title or "(nuova chat)", mode=s.mode,
+                out.append(dict(self.state_of(sid), id=sid, env=s.env, title=s.title or "(nuova chat)", mode=s.mode,
                                 updated=s.updated, tokens=0, goal=None))
         return sorted(out, key=lambda x: -x["updated"])
 
@@ -667,9 +896,12 @@ class Agent:
         return self._enc("<|im_start|>tool\n") + self._enc(_neutralize(text)) + self._enc("\n<|im_end|>\n")
 
     # ---- generation ----
-    def _generate(self, c, emit, opts, temp=None, max_new=None, prio=q4sched.INTERACTIVE, quiet=False):
+    def _generate(self, c, emit, opts, temp=None, max_new=None, prio=q4sched.INTERACTIVE, quiet=False, cont=None,
+                  tool_prefix=""):
         """One assistant generation for conversation c, holding the engine through the scheduler only while it
-        generates. With quiet the text is not streamed (compaction summaries)."""
+        generates. With quiet the text is not streamed (compaction summaries). cont ("reasoning", "content" or
+        "tool") continues a turn cut by the token limit in that section; for "tool", tool_prefix is the call
+        written so far. buf["mode"] is the section it ended in."""
         srv, tok = self.srv, self.srv.tok
         ctx = srv.args.ctx
         if len(c.tokens) >= ctx - 64:
@@ -696,8 +928,9 @@ class Agent:
                 if not quiet:
                     emit({"type": "prefill_done", "fed": fed, "seconds": round(t1 - t0, 3), "restored": restored})
                 dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                gen, pending, tool_text = [], "", ""
-                mode = "content" if c.effort == "off" or quiet else "reasoning"
+                gen, pending, tool_text = [], "", (tool_prefix if cont == "tool" else "")
+                off = self._enc("<think></think>")
+                mode = cont or ("content" if quiet or c.tokens[-len(off):] == off else "reasoning")
                 buf = {"reasoning": "", "content": ""}
                 finish = "length"
 
@@ -732,9 +965,13 @@ class Agent:
                         pending = pending[len(pending) - hold:]
                         return
 
+                steer = None if quiet else opts.get("steer")
                 while len(gen) < max_new:
                     if cancel.is_set():
                         finish = "cancelled"
+                        break
+                    if steer is not None and steer.is_set():
+                        finish = "steered"
                         break
                     if nxt in srv.stop_ids:
                         finish = "stop"
@@ -742,14 +979,31 @@ class Agent:
                     gen.append(nxt)
                     route(dec.decode(tok.token_bytes(nxt)))
                     nxt = e.step(nxt, smp)
+                if finish == "length":
+                    # the engine may hold a token past gen (a speculative one): keep it, so that a continuation
+                    # extends what the engine holds instead of reading the whole conversation again
+                    done = c.tokens + gen
+                    extra = e.hist[len(done):] if e.hist[:len(done)] == done else []
+                    nxt = e.pending[0] if e.pending else nxt     # sampled, not fed yet
+                    if nxt in srv.stop_ids:
+                        finish = "stop"
+                    else:
+                        extra = extra + [nxt]          # a continuation then feeds just this token
+                    for t in extra:
+                        gen.append(t)
+                        route(dec.decode(tok.token_bytes(t)))
+                    e.pending = []
                 route(dec.decode(b"", final=True), final=True)
                 t2 = time.time()
+        if finish == "steered" and mode == "reasoning":
+            gen = gen + self._enc("\n</think>\n\n")      # close the reasoning cut short
         c.tokens = c.tokens + gen
         c.open = True
         if not quiet:
             emit({"type": "stats", "fed": fed, "prefill_s": round(t1 - t0, 3), "gen": len(gen),
                   "gen_s": round(t2 - t1, 3), "ctx_used": len(c.tokens) + 1, "ctx": ctx, "finish": finish,
                   "restored": restored})
+        buf["mode"] = mode
         return buf, tool_text, finish
 
     # ---- compaction (after ds4-agent: a summary written by the model replaces the history, and a short
@@ -786,6 +1040,11 @@ class Agent:
         req = self._user_turn(COMPACT_PROMPT.format(extra=("\n\nAlso: " + extra) if extra else ""))
         opener = self._enc("<|im_start|>assistant\n<think></think>")
         text = self.srv.tok.decode(base[head_n:])
+        free = ctx - len(base) - len(req) - len(opener) - 64
+        if budget > free >= 1536:
+            # a shorter summary that extends what the engine holds (only the request is read) beats a full one
+            # that has to read the whole conversation again as text (minutes on this machine)
+            budget = free
         if len(base) + len(req) + len(opener) + budget + 64 <= ctx:
             src = base + req + opener
         else:                       # too full even for the request: summarize a text with its middle cut out
@@ -844,17 +1103,32 @@ class Agent:
         return True
 
     # ---- tools ----
-    def _approve(self, cid, cancel):
+    def _needs_ok(self, s, name):
+        """Whether this tool call waits for the user, under the session's approval mode (read live)."""
+        if not self._needs_approval(name):
+            return False
+        mode = getattr(s, "approval", "ask") if s is not None else "ask"
+        if mode == "auto":
+            return False
+        if mode == "edits" and name in ("write", "edit"):
+            return False
+        return True
+
+    def _approve(self, cid, cancel, s=None, name=""):
         evt = threading.Event()
         self.approvals[cid] = [evt, False]
         while not evt.wait(0.2):
             if cancel.is_set():
                 break
+            if s is not None and not self._needs_ok(s, name):    # the user switched the approval mode meanwhile
+                self.approvals.pop(cid, None)
+                return True
         return self.approvals.pop(cid, [None, False])[1]
 
     def _exec(self, s, c, name, args, emit, opts):
         """Runs one tool call of conversation c; returns (ok, output)."""
-        if name not in c.tools:
+        # skill is not among the model's tools: only the user's /name writes that call (the parser drops it otherwise)
+        if name not in c.tools and name != "skill":
             return False, "tool %s is not available to this agent; available: %s" % (name, ", ".join(c.tools))
         if name == "spawn_agent":
             return True, self._spawn(s, c, args, emit, opts)
@@ -984,15 +1258,16 @@ class Agent:
                        "then call goal_done again." % _clip(report, 4000))
 
     # ---- the agent loop: generate, run the tool calls, feed the results back, repeat ----
-    def _run_calls(self, s, c, calls, emit, opts):
+    def _run_calls(self, s, c, calls, emit, opts, after=None):
         """Runs the tool calls of the assistant turn that c.tokens ends with, closes that turn and opens the
-        next one after the tool results. The engine is free while tools run and approvals wait."""
-        results = []
+        next one after the tool results. The engine is free while tools run and approvals wait.
+        after(oks) may return a note from the harness, appended to the last result."""
+        results, oks = [], []
         for name, args in calls:
             cid = uuid.uuid4().hex[:10]
-            need = self._needs_approval(name) and not opts["auto_approve"]
+            need = self._needs_ok(s, name)
             emit({"type": "tool_call", "id": cid, "name": name, "args": args, "needs_approval": need})
-            allowed = self._approve(cid, opts["cancel"]) if need else True
+            allowed = self._approve(cid, opts["cancel"], s, name) if need else True
             if opts["cancel"].is_set():
                 ok, out = False, "cancelled by the user"
             elif not allowed:
@@ -1001,6 +1276,10 @@ class Agent:
                 ok, out = self._exec(s, c, name, args, emit, opts)
             emit({"type": "tool_result", "id": cid, "ok": ok, "output": out, "denied": not allowed})
             results.append(out)
+            oks.append(ok and not _looks_failed(name, out))
+        note = after(oks) if after else ""
+        if note and results:
+            results[-1] = results[-1] + "\n\n" + note
         c.tokens = c.tokens + self._close_assistant()
         for r in results:
             c.tokens = c.tokens + self._tool_turn(r)
@@ -1019,23 +1298,80 @@ class Agent:
         self._run_calls(s, c, [(name, args)], emit, opts)
 
     def _loop(self, s, c, emit, max_steps, opts):
+        """Generation and tool rounds for one message. A local model can circle around a problem with calls that
+        are never identical (new regexes, new workarounds), so the harness watches the course, not the calls:
+        a run of failures, a checkpoint every CHECK_EVERY steps, and a last generation without tools when the
+        steps run out, so that there is always a report."""
         final = ""
         types = self._types(c)
-        for _ in range(max_steps):
+        state = {"recent": []}
+        bad_calls = 0
+        for step in range(max_steps + 1):
             if self._needs_compact(c, opts["max_tokens"] // 4):
                 self._compact(s, c, emit, opts, "auto")
             buf, tool_text, finish = self._generate(c, emit, opts)
             final = buf["content"]
+            more = 0
+            while finish == "length" and buf["mode"] in ("reasoning", "content", "tool") \
+                    and more < (TOOL_CONTINUE if buf["mode"] == "tool" else LENGTH_CONTINUE) \
+                    and not opts["cancel"].is_set() and len(c.tokens) < self.srv.args.ctx - 1024:
+                # the token limit of one generation cut the turn: go on instead of ending the work silently
+                more += 1
+                mode = buf["mode"]
+                if mode == "reasoning" and more == LENGTH_CONTINUE:
+                    c.tokens = c.tokens + self._enc("\n</think>\n\n")      # long enough: now act
+                    mode = "content"
+                    emit({"type": "notice", "text": "Ragionamento molto lungo: lo chiudo e il modello passa ai fatti."})
+                b2, tool_text, finish = self._generate(c, emit, opts, cont=mode, tool_prefix=tool_text)
+                buf = {"reasoning": buf["reasoning"] + b2["reasoning"], "content": buf["content"] + b2["content"],
+                       "mode": b2["mode"]}
+                final = buf["content"]
+            if finish == "length" and not tool_text:
+                emit({"type": "notice", "text": "Il modello ha esaurito i token di questo passo senza agire: "
+                                                "scrivi «continua» per riprendere."})
+            if finish == "steered":
+                if self._take_steer(s, c, emit, opts):
+                    continue
+                finish = "stop"
+            if step == max_steps:                 # the report written after the last allowed tool step
+                emit({"type": "notice", "text": "Limite di %d passi con strumenti raggiunto: il modello ha scritto "
+                                                "il punto della situazione." % max_steps})
+                return final
             calls = parse_tool_calls(tool_text, types) if (c.tools and tool_text) else []
+            if tool_text and not calls and finish != "cancelled" and bad_calls < BAD_CALL_RETRIES:
+                # tell the model instead of ending the work: it writes the call again
+                bad_calls += 1
+                emit({"type": "notice", "text": "Chiamata a uno strumento non valida: chiedo al modello di riscriverla."})
+                c.tokens = c.tokens + self._close_assistant() + self._tool_turn(BAD_CALL_NOTE) + self._assistant_open(c)
+                c.open = True
+                continue
             if tool_text and not calls:
                 emit({"type": "notice", "text": "Chiamata a uno strumento non valida: ignorata."})
             if finish == "cancelled" or not calls:
                 return final
-            self._run_calls(s, c, calls, emit, opts)
+            bad_calls = 0
+            self._run_calls(s, c, calls, emit, opts,
+                            after=lambda oks, step=step: self._course_note(oks, step, max_steps, state, emit))
             if opts["cancel"].is_set():
                 return final
-        emit({"type": "notice", "text": "Limite di %d passi con strumenti raggiunto." % max_steps})
+            self._take_steer(s, c, emit, opts)
         return final
+
+    def _course_note(self, oks, step, max_steps, state, emit):
+        """A note from the harness appended to the tool results, or "": the last step, a run of failures,
+        or a checkpoint."""
+        state["recent"] = (state["recent"] + list(oks))[-FAIL_WINDOW:]
+        if step + 1 == max_steps:
+            return LAST_STEP_NOTE % max_steps
+        n = state["recent"].count(False)
+        if n >= FAIL_LIMIT:            # failures mixed with diagnostic calls that work: still a dead end
+            k, state["recent"] = len(state["recent"]), []
+            emit({"type": "notice", "text": "%d chiamate fallite sulle ultime %d: chiesto al modello di cambiare "
+                                            "strada." % (n, k)})
+            return FAIL_NOTE % (n, k)
+        if (step + 1) % CHECK_EVERY == 0:
+            return CHECK_NOTE % (step + 1, CHECK_EVERY)
+        return ""
 
     # ---- one user message ----
     def _root(self, s):
@@ -1053,17 +1389,25 @@ class Agent:
         if not c.tokens:
             s.tools = list(c.tools)
             system = {"agent": AGENT_SYSTEM, "lead": LEAD_SYSTEM}.get(s.kind())
-            c.tokens = self._first_prompt(
-                c, self._system(c, system.format(ws=s.workspace, lines=READ_DEFAULT_LINES)) if system else None, text)
+            if system:
+                system = system.format(ws=s.workspace, lines=READ_DEFAULT_LINES)
+                if len(s.folders) > 1:
+                    system += "\n\n" + self._folders_note(s)
+            s.notes = []
+            c.tokens = self._first_prompt(c, self._system(c, system) if system else None, text)
             c.open = True
             return
         turn = self._user_turn(text)
+        if s.notes and not c.aid:
+            notes = self._enc("".join("<|im_start|>system\n" + n + "<|im_end|>\n" for n in s.notes))
+            s.notes = []
+            turn = notes + turn
         if self._needs_compact(c, len(turn) + opts["max_tokens"] // 4):
             self._compact(s, c, emit, opts, "auto")
         c.tokens = c.tokens + (self._close_assistant() if c.open else []) + turn + self._assistant_open(c)
         c.open = True
 
-    def start(self, s, message, auto_approve=False, temperature=0.6, max_tokens=4096):
+    def start(self, s, message, auto_approve=None, temperature=0.6, max_tokens=4096):
         """Starts working on a user message in a background thread; returns its Run."""
         with self.lock:
             r = self.runs.get(s.id)
@@ -1097,17 +1441,25 @@ class Agent:
                 items.append(dict(d))
             r.emit(d)
 
-        opts = {"auto_approve": auto_approve, "temperature": temperature, "max_tokens": max_tokens,
-                "cancel": r.cancel}
+        if auto_approve is not None:          # old clients: a yes/no per message
+            s.approval = "auto" if auto_approve else s.approval
+        opts = {"temperature": temperature, "max_tokens": max_tokens, "cancel": r.cancel,
+                "steer": r.steer_evt, "run": r}
         try:
             ev({"type": "user", "text": message})
             if not s.title:
                 s.title = message.strip().splitlines()[0][:70] if message.strip() else "(senza titolo)"
             c = self._root(s)
+            self._sync_env(s, c)
             self._turn(s, c, message, ev, opts)
         except Exception as ex:  # noqa: BLE001
             ev({"type": "error", "text": str(ex) if isinstance(ex, ValueError) else "%s: %s" % (type(ex).__name__, ex)})
         finally:
+            with self.lock:              # steering that came too late for this run: first in the queue
+                r.closing = True
+                if r.steer:
+                    self.pending[s.id] = r.steer + self.pending.get(s.id, [])
+                    r.steer = []
             c = self.roots.get(s.id)
             if c is not None:
                 s.tokens, s.open = c.tokens, c.open
@@ -1118,6 +1470,7 @@ class Agent:
                 r.emit({"type": "error", "text": "salvataggio non riuscito: %s" % ex})
             r.emit({"type": "done", "session": s.id, "title": s.title})
             r.finish()
+            self._next_queued(s, r, temperature, max_tokens)
 
     def _turn(self, s, c, message, ev, opts):
         kind = s.kind()
@@ -1137,7 +1490,7 @@ class Agent:
                 forced = ("start_team", {"goal": rest})
             elif kind == "chat":
                 ev({"type": "notice", "text": "/team funziona in modalità Agente: in Chat non ci sono strumenti."})
-        elif cmd and cmd in c.skills and "skill" in c.tools:
+        elif cmd and cmd in c.skills:            # the skill's full text goes in here, and only here
             forced = ("skill", {"name": cmd})
         self._user_message(s, c, message, ev, opts)
         if forced:
@@ -1238,7 +1591,7 @@ class Agent:
             if d["type"] == "compact":
                 items.append(dict(d))
             r.emit(d)
-        opts = {"auto_approve": False, "temperature": 0.0, "max_tokens": 4096, "cancel": sched.preempt}
+        opts = {"temperature": 0.0, "max_tokens": 4096, "cancel": sched.preempt}
         old, old_open = list(c.tokens), c.open
         try:
             ok = self._compact(s, c, ev, opts, "idle", prio=q4sched.BACKGROUND)
@@ -1254,6 +1607,7 @@ class Agent:
         finally:
             r.emit({"type": "done", "session": s.id, "title": s.title})
             r.finish()
+            self._next_queued(s, r)
 
     def _warm(self, c):
         srv = self.srv

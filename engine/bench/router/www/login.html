@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="CSRFtoken" content="{{csrf}}">
+<title>Login</title>
+<link href="/css/gw.css" rel="stylesheet">
+<script src="/js/main-min.js"></script>
+<script src="/js/srp-min.js"></script>
+</head>
+<body>
+<div class="container">
+  <div class="logo">MODEM TIM</div>
+  <form class="form-signin" onsubmit="return false">
+    <h2 class="form-signin-heading">Accedi</h2>
+    <div id="erroruserpass" class="alert alert-error hide">Nome utente o password non validi</div>
+    <div id="lockmsg" class="alert alert-error hide"></div>
+    <!-- The default username is "admin"; the default password is the "access code" printed on the label under the gateway -->
+    <input type="text" id="srp_username" class="input-block-level" placeholder="Nome utente" value="admin" autofocus>
+    <input type="password" id="srp_password" class="input-block-level" placeholder="Password">
+    <label><input type="checkbox" id="showPassword" onclick="showPass()"> Mostra password</label>
+    <button class="btn btn-primary" id="sign-me-in">Accedi</button>
+  </form>
+</div>
+<script>
+var userNames = "";
+var legacySalts = "";
+var triesbeforemsg = 3;
+var loginFailureAttempt = true;
+</script>
+<script src="/js/login.js"></script>
+</body>
+</html>
