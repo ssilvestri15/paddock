@@ -1,0 +1,42 @@
+/* 1200x630 preview cards, rendered to PNG by make.sh */
+* { box-sizing: border-box; margin: 0; }
+html, body { width: 1200px; height: 630px; overflow: hidden; }
+body { background: #0c0c0d; color: #ececee; font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  padding: 56px 64px; position: relative; -webkit-font-smoothing: antialiased; }
+body::before { content: ""; position: absolute; inset: -260px -200px auto; height: 620px;
+  background: radial-gradient(55% 60% at 50% 0%, rgba(225, 6, 0, .28), transparent 70%); }
+body > * { position: relative; }
+.top { display: flex; align-items: center; gap: 16px; }
+.top img { width: 52px; height: 52px; border-radius: 50%; }
+.top b { font-size: 34px; font-weight: 650; letter-spacing: -.01em; }
+.top .pill { margin-left: auto; padding: 9px 20px; border-radius: 999px; background: #161618; box-shadow: inset 0 0 0 1.5px #2f2f35;
+  color: #a3a3ab; font-size: 21px; display: flex; align-items: center; gap: 10px; }
+.top .pill i { width: 10px; height: 10px; border-radius: 50%; background: #3ccf7f; }
+h1 { margin-top: 44px; font-size: 64px; line-height: 1.06; font-weight: 700; letter-spacing: -.03em; }
+h1 em { font-style: normal; background: linear-gradient(90deg, #f2241a, #ff7a59); -webkit-background-clip: text; color: transparent; }
+.row { position: absolute; left: 64px; right: 64px; bottom: 56px; display: flex; gap: 18px; }
+.stat { flex: 1; padding: 22px 26px; border-radius: 28px; background: #161618; box-shadow: inset 0 0 0 1.5px #232327; }
+.stat b { display: block; font-size: 48px; line-height: 1.1; font-weight: 700; letter-spacing: -.02em; }
+.stat b small { font-size: 22px; color: #a3a3ab; font-weight: 600; margin-left: 6px; }
+.stat span { color: #a3a3ab; font-size: 21px; }
+.stat.red b { color: #f2241a; }
+/* tech: the split */
+.flow { position: absolute; left: 64px; right: 64px; bottom: 56px; display: flex; align-items: center; gap: 16px; }
+.node { flex: 1; padding: 24px 26px; border-radius: 30px; background: #161618; box-shadow: inset 0 0 0 1.5px #2f2f35; }
+.node b { display: block; font-size: 32px; font-weight: 700; }
+.node span { display: block; margin-top: 6px; color: #a3a3ab; font-size: 21px; line-height: 1.35; }
+.node.gpu { background: linear-gradient(160deg, rgba(225, 6, 0, .22), #161618 70%); box-shadow: inset 0 0 0 1.5px rgba(225, 6, 0, .5); }
+.node.gpu b { color: #ff5a4f; }
+.node.cpu b { color: #5b9cff; }
+.arrow { font-size: 40px; color: #6e6e77; }
+/* bench: bars */
+.chart { position: absolute; left: 64px; right: 64px; bottom: 52px; padding: 26px 30px; border-radius: 30px; background: #161618;
+  box-shadow: inset 0 0 0 1.5px #232327; display: grid; gap: 16px; }
+.chart .h { color: #a3a3ab; font-size: 21px; }
+.bar { display: grid; grid-template-columns: 330px 1fr 110px; align-items: center; gap: 20px; font-size: 23px; }
+.bar .lbl { color: #c9c9cf; }
+.bar .trk { height: 22px; border-radius: 99px; background: #1f1f23; overflow: hidden; }
+.bar .trk i { display: block; height: 100%; border-radius: 99px; background: #5b9cff; }
+.bar.p .trk i { background: linear-gradient(90deg, #e10600, #f2241a); }
+.bar .val { text-align: right; font-weight: 700; font-size: 28px; }
+.bar.p .val { color: #f2241a; }
