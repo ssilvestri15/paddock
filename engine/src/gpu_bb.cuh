@@ -551,7 +551,7 @@ __global__ void __launch_bounds__(256) k_bb_exp_gu_q4k(const uint8_t *gbase, con
     if (lane == 0) (blockIdx.z ? uout_b : gout_b)[((uint64_t)t * K + k) * F + r] = acc;
 }
 __global__ void __launch_bounds__(256) k_bb_exp_down(const uint8_t *dbase, uint64_t slot_bytes, uint32_t rb, const int32_t *gslot_b,
-                                                     const float *gin_b, const float *uin_b, const float *wts_b, uint32_t E, uint32_t F, uint32_t K, float *y_b) {
+                                                     const float *gin_b, const float *uin_b, const float *wts_b, uint32_t E, uint32_t F, uint32_t K, float *y_b, int dn_iq4) {
     __shared__ int xq[2048 / 4];
     __shared__ float xd[2048 / 32];
     const uint32_t t = blockIdx.y / K, k = blockIdx.y % K;
@@ -561,7 +561,7 @@ __global__ void __launch_bounds__(256) k_bb_exp_down(const uint8_t *dbase, uint6
     __syncthreads();
     const uint32_t w = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + w;
     const uint8_t *row = dbase + (uint64_t)slot * slot_bytes + (uint64_t)r * rb;
-    const float acc = q4k_row_dot(row, xq, xd, F, lane);
+    const float acc = dn_iq4 ? iq4xs_row_dot(row, xq, xd, F, lane) : q4k_row_dot(row, xq, xd, F, lane);
     if (lane == 0) y_b[((uint64_t)t * K + k) * E + r] = wts_b[t * 16 + k] * acc;
 }
 /* routed = CPU answer + cached experts; blk = routed + sigmoid(sg) * shared. One block per token. */
@@ -765,7 +765,7 @@ static void bb_pre(q4e_gpu *g, const bbacts &h, uint32_t n, uint32_t il, q4e_xch
             k_bb_exp_gu_q4k<<<dim3(F / 8, K * n, 2), 256, 0, s>>>(g->xg, g->xu, g->xs_gu, g->rb_gu, h.gslot, h.mixed, h.sE, E, F, K, h.eg, h.eu);
         else
             k_bb_exp_gu<<<dim3(F / 8, K * n, 2), 256, 0, s>>>(g->xg, g->xu, g->xs_gu, g->rb_gu, h.gslot, h.mixed, h.sE, E, F, K, h.eg, h.eu);
-        k_bb_exp_down<<<dim3(E / 8, K * n), 256, 0, s>>>(g->xdn, g->xs_dn, g->rb_dn, h.gslot, h.eg, h.eu, h.wts, E, F, K, h.yexp);
+        k_bb_exp_down<<<dim3(E / 8, K * n), 256, 0, s>>>(g->xdn, g->xs_dn, g->rb_dn, h.gslot, h.eg, h.eu, h.wts, E, F, K, h.yexp, g->dn_iq4);
     }
 }
 

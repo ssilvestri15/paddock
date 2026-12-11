@@ -231,7 +231,7 @@ template <int T> static void mvq_t(cudaStream_t s, const dmat &W, const float *x
 
 /* ------------------------------------------------------------------ VRAM expert cache */
 /* Cached routed experts are computed here while the CPU computes the others.
- * gate/up: IQ4_XS, down: Q4_K (the layout of the IQ4_XS files). */
+ * gate/up: IQ4_XS or Q4_K, down: Q4_K (unsloth's IQ4_XS files) or IQ4_XS (bartowski's). */
 enum { T_Q4_K = 12, T_IQ4_XS = 23 };
 
 /* 8 IQ4_NL table values for the 8 nibbles of q4: .x low nibbles, .y high nibbles */
@@ -326,6 +326,23 @@ __device__ __forceinline__ float q4k_row_dot(const uint8_t *row, const int *xq, 
     return warp_sum(acc);
 }
 
+/* IQ4_XS dot of one 256-aligned row with xq/xd (n values), one warp: lane covers 4 low and 4 high nibbles of a 32-block. */
+__device__ __forceinline__ float iq4xs_row_dot(const uint8_t *row, const int *xq, const float *xd, uint32_t n, uint32_t lane) {
+    const uint32_t ib = lane >> 2, t = lane & 3;
+    float acc = 0.0f;
+    for (uint32_t base = 0; base < n; base += 256) {
+        const uint8_t *b = row + (base >> 8) * 136;
+        const float d = h2f(b);
+        const uint16_t sh = *(const uint16_t *)(b + 2);
+        const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+        const int2 v = iq4_lookup(*(const uint32_t *)(b + 8 + 16 * ib + 4 * t));
+        const uint32_t e0 = base + 32 * ib + 4 * t;
+        const int dot = __dp4a(v.x, xq[e0 >> 2], __dp4a(v.y, xq[(e0 + 16) >> 2], 0));
+        acc += d * (float)(ls - 32) * xd[(base + 32 * ib) >> 5] * (float)dot;
+    }
+    return warp_sum(acc);
+}
+
 /* As k_exp_gu, for gate/up in Q4_K (antirez's Q4_K-Routed files). */
 __global__ void __launch_bounds__(256) k_exp_gu_q4k(const uint8_t *gbase, const uint8_t *ubase, uint64_t slot_bytes, uint32_t rb,
                                                     const int32_t *gslot, const float *__restrict__ x, uint32_t E, uint32_t F, float *gout, float *uout) {
@@ -344,7 +361,7 @@ __global__ void __launch_bounds__(256) k_exp_gu_q4k(const uint8_t *gbase, const 
 
 /* down rows of the cached expert k from h = silu(g) * u: grid (E / 8, K), y[k][r] = w[k] * (W_down h)[r]. */
 __global__ void __launch_bounds__(256) k_exp_down(const uint8_t *dbase, uint64_t slot_bytes, uint32_t rb, const int32_t *gslot,
-                                                  const float *gin, const float *uin, const float *wts, uint32_t E, uint32_t F, float *y) {
+                                                  const float *gin, const float *uin, const float *wts, uint32_t E, uint32_t F, float *y, int dn_iq4) {
     __shared__ int xq[2048 / 4];
     __shared__ float xd[2048 / 32];
     const uint32_t k = blockIdx.y;
@@ -354,23 +371,7 @@ __global__ void __launch_bounds__(256) k_exp_down(const uint8_t *dbase, uint64_t
     __syncthreads();
     const uint32_t w = threadIdx.x >> 5, lane = threadIdx.x & 31, r = blockIdx.x * 8 + w;
     const uint8_t *row = dbase + (uint64_t)slot * slot_bytes + (uint64_t)r * rb;
-    const uint32_t i = lane * 8, j = i >> 6, hi = (i & 63) >= 32, ll = i & 31, sub = 2 * j + hi;
-    float acc = 0.0f;
-    for (uint32_t base = 0; base < F; base += 256) {
-        const uint8_t *b = row + (base >> 8) * 144;
-        int sc, mn;
-        scale_min_k4((int)sub, b + 4, sc, mn);
-        const uint2 qv = *(const uint2 *)(b + 16 + 32 * j + ll);
-        const uint32_t s4 = hi ? 4 : 0;
-        const int v0 = (int)((qv.x >> s4) & 0x0F0F0F0Fu), v1 = (int)((qv.y >> s4) & 0x0F0F0F0Fu);
-        const uint32_t e = base + i;
-        const int x0 = xq[e >> 2], x1 = xq[(e >> 2) + 1];
-        const int dot = __dp4a(v1, x1, __dp4a(v0, x0, 0));
-        const int sx = __dp4a(0x01010101, x1, __dp4a(0x01010101, x0, 0));
-        const float2 dm = __half22float2(*(const __half2 *)b);
-        acc += xd[e >> 5] * (dm.x * (float)sc * (float)dot - dm.y * (float)mn * (float)sx);
-    }
-    acc = warp_sum(acc);
+    const float acc = dn_iq4 ? iq4xs_row_dot(row, xq, xd, F, lane) : q4k_row_dot(row, xq, xd, F, lane);
     if (lane == 0) y[k * E + r] = wts[k] * acc;
 }
 
@@ -1010,14 +1011,20 @@ __global__ void k_ple_conv(float *R, const float *gated, const float *normed, fl
 
 /* Sampling over V logits in one block of 1024 threads: greedy when temperature <= 0, else
  * top-k (k <= 256) / top-p with temperature. Writes the token to dev and host. */
-__global__ void __launch_bounds__(1024) k_sample(const float *logits, uint32_t V, const q4e_tok_in *in, const dtok *t,
-                                                 int32_t *sampled, q4e_tok_out *out) {
+__global__ void __launch_bounds__(1024) k_sample(float *logits, uint32_t V, const q4e_tok_in *in, const dtok *t,
+                                                 int32_t *sampled, q4e_tok_out *out, uint8_t *seen) {
     __shared__ float sv[1024];
     __shared__ int32_t si[1024];
     __shared__ float cand_v[512];
     __shared__ int32_t cand_i[512];
     __shared__ uint32_t ncand;
     const uint32_t tid = threadIdx.x;
+    /* presence penalty (as in the OpenAI API and vLLM): a flat cut of the logits of the tokens already present */
+    const float pres = in->presence;
+    if (pres != 0.0f) {
+        for (uint32_t i = tid; i < V; i += 1024) if (seen[i]) logits[i] -= pres;
+        __syncthreads();
+    }
     /* argmax (lowest index on ties) */
     float bv = -INFINITY; int32_t bi = 0x7fffffff;
     for (uint32_t i = tid; i < V; i += 1024) { const float v = logits[i]; if (v > bv) { bv = v; bi = (int32_t)i; } }
@@ -1090,6 +1097,7 @@ __global__ void __launch_bounds__(1024) k_sample(const float *logits, uint32_t V
     }
     if (tid == 0) {
         *sampled = tok;
+        seen[tok] = 1;
         if (out) { out->token = tok; out->prob = prob; __threadfence_system(); out->seq = t->seq; }
     }
 }
@@ -1200,6 +1208,7 @@ struct q4e_gpu {
     int32_t *sel, *n_sel;
     float *rl, *sh_g, *sh_u, *sh_h, *sh_y, *sh_s, *routed, *logits;
     int32_t *ids, *sampled, *err;
+    uint8_t *seen;               /* n_vocab flags: tokens present, for the presence penalty */
     float *wts;
     float *ple_key, *ple_keyn, *ple_query, *ple_value, *ple_gated, *ple_normed, *ple_hist;
     dtok *tok;
@@ -1214,6 +1223,7 @@ struct q4e_gpu {
     uint64_t xs_gu, xs_dn;       /* bytes of one slot in xg/xu and in xdn */
     uint32_t rb_gu, rb_dn, nslots;
     int gu_q4k;                  /* cached gate/up rows are Q4_K instead of IQ4_XS */
+    int dn_iq4;                  /* cached down rows are IQ4_XS instead of Q4_K (bartowski-style files, overlays from them) */
     int32_t *elut;               /* [n_trunk][n_expert] -> slot or -1 */
     int32_t *gslot;              /* per routed expert of the current layer */
     float *eg, *eu, *yexp;       /* K x F, K x F, K x E */
@@ -1494,6 +1504,8 @@ extern "C" q4e_gpu *q4e_gpu_new(const q4e_model *m, uint32_t cap) {
     alloc_acts(g);
 #define A(n) (float *)dalloc(g, (size_t)(n) * sizeof(float))
     g->logits = A(c->n_vocab);
+    g->seen = (uint8_t *)dalloc(g, c->n_vocab);
+    CK(cudaMemset(g->seen, 0, c->n_vocab));
     g->elut = (int32_t *)dalloc(g, (size_t)c->n_trunk * c->n_expert * sizeof(int32_t));
     CK(cudaMemset(g->elut, 0xFF, (size_t)c->n_trunk * c->n_expert * sizeof(int32_t)));
     g->sampled = (int32_t *)dalloc(g, 16); g->err = (int32_t *)dalloc(g, 16);
@@ -1733,7 +1745,7 @@ static void enq_experts(q4e_gpu *g, uint32_t il) {
         k_exp_gu_q4k<<<dim3(F / 8, K, 2), 256, 0, g->st>>>(g->xg, g->xu, g->xs_gu, g->rb_gu, g->gslot, g->mixed, E, F, g->eg, g->eu);
     else
         k_exp_gu<<<dim3(F / 8, K, 2), 256, 0, g->st>>>(g->xg, g->xu, g->xs_gu, g->rb_gu, g->gslot, g->mixed, E, F, g->eg, g->eu);
-    k_exp_down<<<dim3(E / 8, K), 256, 0, g->st>>>(g->xdn, g->xs_dn, g->rb_dn, g->gslot, g->eg, g->eu, g->wts, E, F, g->yexp);
+    k_exp_down<<<dim3(E / 8, K), 256, 0, g->st>>>(g->xdn, g->xs_dn, g->rb_dn, g->gslot, g->eg, g->eu, g->wts, E, F, g->yexp, g->dn_iq4);
 }
 
 static void enq_post(q4e_gpu *g) {
@@ -1747,7 +1759,7 @@ static void enq_head(q4e_gpu *g, q4e_tok_out *out) {
     const q4e_config *c = &g->c;
     enq_hc_mix(g, g->out_hc_norm, g->out_hc_down, g->out_hc_up, NULL);
     mv(g->st, g->output, g->mixed, g->logits);
-    k_sample<<<1, 1024, 0, g->st>>>(g->logits, c->n_vocab, g->ind, g->tok, g->sampled, out);
+    k_sample<<<1, 1024, 0, g->st>>>(g->logits, c->n_vocab, g->ind, g->tok, g->sampled, out, g->seen);
 }
 
 /* ---- step mode ---- */
@@ -1840,6 +1852,17 @@ extern "C" void q4e_gpu_graph_sync(q4e_gpu *g) {
     int32_t err = 0;
     CK(cudaMemcpy(&err, g->err, 4, cudaMemcpyDeviceToHost));
     if (err) { fprintf(stderr, "q4e cuda: timeout waiting for the CPU experts\n"); exit(1); }
+}
+
+extern "C" void q4e_gpu_set_presence(q4e_gpu *g, float presence, const int32_t *ids, int n) {
+    const uint32_t V = g->c.n_vocab;
+    uint8_t *h = (uint8_t *)calloc(V, 1);
+    if (!h) { fprintf(stderr, "q4e cuda: out of memory\n"); exit(1); }
+    for (int i = 0; i < n; i++) if (ids[i] >= 0 && (uint32_t)ids[i] < V) h[ids[i]] = 1;
+    CK(cudaStreamSynchronize(g->st));
+    CK(cudaMemcpy(g->seen, h, V, cudaMemcpyHostToDevice));
+    free(h);
+    g->inh->presence = presence;
 }
 
 extern "C" void q4e_gpu_get_logits(q4e_gpu *g, float *logits) {
@@ -1999,9 +2022,12 @@ extern "C" uint32_t q4e_gpu_expert_cache(q4e_gpu *g, const uint32_t *order, uint
     for (uint32_t il = 0; il < c->n_trunk; il++) {
         const q4e_layer *L = &m->layer[il];
         const uint32_t gt = m->layer[0].gate_exps.type;
-        if ((gt != T_IQ4_XS && gt != T_Q4_K) || L->gate_exps.type != gt || L->up_exps.type != gt || L->down_exps.type != T_Q4_K) return 0;
+        const uint32_t dt = m->layer[0].down_exps.type;
+        if ((gt != T_IQ4_XS && gt != T_Q4_K) || L->gate_exps.type != gt || L->up_exps.type != gt ||
+            (dt != T_Q4_K && dt != T_IQ4_XS) || L->down_exps.type != dt) return 0;
     }
     g->gu_q4k = m->layer[0].gate_exps.type == T_Q4_K;
+    g->dn_iq4 = m->layer[0].down_exps.type == T_IQ4_XS;
     g->rb_gu = (uint32_t)m->layer[0].gate_exps.row_bytes;
     g->rb_dn = (uint32_t)m->layer[0].down_exps.row_bytes;
     g->xs_gu = (uint64_t)F * g->rb_gu;
@@ -2324,7 +2350,7 @@ static void mtp_setup(q4e_gpu *g) {
             q4e_gpu *v = g->vb[b];
             enq_hc_mix(v, g->out_hc_norm, g->out_hc_down, g->out_hc_up, NULL);
             mv(g->st, g->output, v->mixed, v->logits);
-            k_sample<<<1, 1024, 0, g->st>>>(v->logits, c->n_vocab, g->ind, v->tok, v->sampled, g->voutd + b);
+            k_sample<<<1, 1024, 0, g->st>>>(v->logits, c->n_vocab, g->ind, v->tok, v->sampled, g->voutd + b, g->seen);
         }
         k_doneB<<<1, 1, 0, g->st>>>(g->bid, g->bseqd);
         CK(cudaStreamEndCapture(g->st, &gr));

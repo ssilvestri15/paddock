@@ -372,6 +372,10 @@ static int32_t mtp_run(q4e_engine *e, int kind, const int32_t *tokens, int32_t i
 
 int q4e_engine_mtp(const q4e_engine *e) { return e->mtp; }
 
+void q4e_engine_set_presence(q4e_engine *e, float presence, const int32_t *ids, int n) {
+    q4e_gpu_set_presence(e->gpu, presence, ids, n);
+}
+
 static int32_t step_core(q4e_engine *e, int32_t token, const q4e_sampling *s, float *logits, float *prob) {
     const q4e_config *c = &e->m.c;
     if (token < 0 || (uint32_t)token >= c->n_vocab) { fprintf(stderr, "q4e: token %d out of range\n", token); exit(1); }

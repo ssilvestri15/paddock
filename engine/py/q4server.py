@@ -21,6 +21,7 @@ import jinja2  # noqa: E402
 
 # context sizes the GUI offers: the attention caches take about 48 KB of VRAM a token, and an 8 GB GPU cannot
 # allocate much more than 64k next to the trunk (a failed allocation would end the process)
+VARIANTS = ("normal", "uncensored", "cyber")     # model variants: the base, and overlays given with --uncensored / --cyber
 CTX_CHOICES = (8192, 16384, 32768, 65536)
 
 
@@ -53,6 +54,7 @@ class Engine:
                                         ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)]
         L.q4e_api_step_spec.restype = ctypes.c_int
         L.q4e_api_mtp.argtypes = [ctypes.c_void_p]; L.q4e_api_mtp.restype = ctypes.c_int
+        L.q4e_api_set_presence.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.POINTER(ctypes.c_int32), ctypes.c_int]
         q4sched.bind_state_api(L)
         self.e = L.q4e_api_new(model.encode(), ctx, threads, (expert_stats or "").encode(), vram_reserve_mb, 1 if verbose else 0)
         if not self.e:
@@ -142,6 +144,13 @@ class Engine:
         return cut
 
     PREEMPT_CHUNK = 512
+
+    def set_presence(self, presence, ids=()):
+        """Presence penalty for the next samples; ids: the tokens of the text being generated so far (the
+        sampler then adds each token it samples)."""
+        ids = list(ids)
+        arr = (ctypes.c_int32 * max(1, len(ids)))(*ids)
+        self.lib.q4e_api_set_presence(self.e, float(presence), arr, len(ids))
 
     def step(self, tok, smp):
         if self.pending:                      # MTP: already fed, already sampled
@@ -284,7 +293,7 @@ class Server:
         # HF's {% generation %} blocks only mark assistant tokens for training masks
         tpl = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", self.tok.chat_template)
         self.template = env.from_string(tpl)
-        self.variant = args.variant if args.uncensored else "normal"
+        self.variant = args.variant if self._overlay_for(args.variant) else "normal"
         self._set_override_env(self.variant)
         self.sched = q4sched.Scheduler()
         self.cache = q4sched.StateCache(args.kv_cache, int(args.kv_cache_gb * (1 << 30))) if args.kv_cache_gb > 0 else None
@@ -337,16 +346,20 @@ class Server:
             e.newline_ids = set(self.tok.encode("\n"))
         return e
 
+    def _overlay_for(self, variant):
+        """Overlay GGUF of a variant: --uncensored or --cyber; None for normal or when the file was not given."""
+        return {"uncensored": self.args.uncensored, "cyber": self.args.cyber}.get(variant)
+
     def _set_override_env(self, variant):
-        """The engine reads Q4E_OVERRIDE when it loads: --override always, plus --uncensored in that variant."""
-        parts = [p for p in (self.args.override, self.args.uncensored if variant == "uncensored" else None) if p]
+        """The engine reads Q4E_OVERRIDE when it loads: --override always, plus the variant's overlay."""
+        parts = [p for p in (self.args.override, self._overlay_for(variant)) if p]
         if parts:
             os.environ["Q4E_OVERRIDE"] = ";".join(parts)
         else:
             os.environ.pop("Q4E_OVERRIDE", None)
 
     def set_variant(self, variant):
-        """Reloads the engine with or without the uncensored overlay (tensors are replaced at load time)."""
+        """Reloads the engine with another variant's overlay, or none (tensors are replaced at load time)."""
         self._reload(variant=variant)
 
     def set_ctx(self, ctx):
@@ -400,9 +413,15 @@ class Server:
     def generate(self, prompt_ids, req, emit):
         """Runs one generation; emit(kind, text) gets 'reasoning'/'content' deltas. Returns (finish, n_prompt, n_gen, timings)."""
         e = self.engine
-        temp = float(req.get("temperature", 0.7) if req.get("temperature") is not None else 0.7)
-        top_p = float(req.get("top_p", 0.95) if req.get("top_p") is not None else 0.95)
-        top_k = int(req.get("top_k", 40) or 0)
+        # defaults: Qwen's recommended sampling for the mode (thinking or not); a request can override each value
+        d_temp, d_top_p, d_top_k, d_pres = q4agent.sampling(req.get("_thinking", False), self.args)
+        def num(key, default, kind=float):
+            v = req.get(key)
+            return kind(v) if v is not None else default
+        temp = num("temperature", d_temp)
+        top_p = num("top_p", d_top_p)
+        top_k = num("top_k", d_top_k, int) or 0
+        pres = num("presence_penalty", d_pres)
         seed = int(req.get("seed", int(time.time() * 1000) & 0x7FFFFFFF) or 0)
         smp = (temp, top_p, min(top_k, 256), seed)
         max_new = int(req.get("max_tokens") or req.get("max_completion_tokens") or 4096)
@@ -414,6 +433,7 @@ class Server:
             stops = [stops]
         thinking = req.get("_thinking", False)
         t0 = time.time()
+        e.set_presence(pres)
         nxt, fed = e.prefill(prompt_ids, smp)
         t1 = time.time()
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -635,6 +655,7 @@ def make_handler(srv):
                     "model": srv.model_name, "ctx": srv.args.ctx, "ctx_choices": CTX_CHOICES, "mtp": srv.engine.mtp,
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
+                    "cyber_available": bool(srv.args.cyber),
                     "sched": srv.sched.status(), "kv_cache": srv.cache.info() if srv.cache else None,
                     "voice": srv.voice.info() if srv.voice else {"available": False}}))
             if p == "/api/events":
@@ -845,10 +866,10 @@ def make_handler(srv):
                 return self._json(200, {"ok": True})
             if path == "/api/variant":
                 v = req.get("variant")
-                if v not in ("normal", "uncensored"):
-                    return self._json(400, {"error": {"message": "variant must be normal or uncensored"}})
-                if v == "uncensored" and not srv.args.uncensored:
-                    return self._json(400, {"error": {"message": "nessun overlay uncensored: avvia il server con --uncensored FILE"}})
+                if v not in VARIANTS:
+                    return self._json(400, {"error": {"message": "variant must be one of " + ", ".join(VARIANTS)}})
+                if v != "normal" and not srv._overlay_for(v):
+                    return self._json(400, {"error": {"message": "nessun overlay %s: avvia il server con --%s FILE" % (v, v)}})
                 try:
                     t0 = time.time()
                     srv.set_variant(v)        # waits its turn in the scheduler queue
@@ -924,7 +945,8 @@ def make_handler(srv):
                     return self._json(200, {"session": s.id, "queued": q})
             try:
                 ag.start(s, msg, auto_approve=(bool(req["auto_approve"]) if "auto_approve" in req else None),
-                         temperature=float(req.get("temperature", 0.6)), max_tokens=int(req.get("max_tokens", 4096)))
+                         temperature=(float(req["temperature"]) if req.get("temperature") is not None else None),
+                         max_tokens=int(req.get("max_tokens", 4096)))
             except ValueError as ex:
                 return self._json(409, {"error": {"message": str(ex)}})
             return self._json(200, {"session": s.id, "mode": s.mode, "effort": s.effort, "workspace": s.workspace,
@@ -955,6 +977,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=32768)
+    ap.add_argument("--presence-penalty", type=float, default=q4agent.PRESENCE_THINK,
+                    help="presence penalty with reasoning on (Qwen: 0 by default, 0-2 against endless repetition); "
+                         "without reasoning it is Qwen's 1.5")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--expert-stats", default=os.path.join(HERE, "..", "work", "route_stats.bin"))
     ap.add_argument("--vram-reserve", type=int, default=0, help="MB of VRAM left free after the expert cache (0: 640)")
@@ -971,8 +996,11 @@ def main():
     ap.add_argument("--uncensored", default=None,
                     help="overlay GGUF of an uncensored variant: the GUI can switch between normal and uncensored "
                          "(the model is reloaded, about a minute)")
-    ap.add_argument("--variant", choices=("normal", "uncensored"), default="normal",
-                    help="variant loaded at start, when --uncensored is given")
+    ap.add_argument("--cyber", default=None,
+                    help="overlay GGUF of a cybersecurity variant (e.g. Flux-35B-A3B-CyberAgent from gguf_overlay.py), "
+                         "a third choice of the GUI's model switch")
+    ap.add_argument("--variant", choices=VARIANTS, default="normal",
+                    help="variant loaded at start, when its overlay is given")
     ap.add_argument("--mcp-config", default=os.path.join(os.path.expanduser("~"), ".paddock", "mcp.json"),
                     help="MCP servers for the agent, in Claude Desktop's format ({\"mcpServers\": {...}})")
     ap.add_argument("--skills", action="append",

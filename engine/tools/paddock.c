@@ -8,7 +8,7 @@
  * 9333), which tools/appctl.py uses to take screenshots of the GUI and drive it.
  *
  * paddock lives in the system tray: closing the app window leaves the engine running there, and the tray icon
- * opens the window again, switches the model between normal and uncensored, and quits. Quitting stops the
+ * opens the window again, switches the model between normal, uncensored and cyber, and quits. Quitting stops the
  * engine: the server runs in a job object that is killed with this process, together with whatever it started
  * (MCP servers, the agent's commands). The GUI's own "spegni" asks the server to exit, and this follows.
  *
@@ -16,7 +16,8 @@
  *   [paddock]
  *   model=       first file of the GGUF (asked with a file dialog when missing)
  *   uncensored=  overlay GGUF of the uncensored variant (turns on the model switch)
- *   variant=     normal or uncensored: the variant loaded at start (the switch remembers the last one)
+ *   cyber=       overlay GGUF of the cybersecurity variant (a third choice of the switch)
+ *   variant=     normal, uncensored or cyber: the variant loaded at start (the switch remembers the last one)
  *   ctx=         context size in tokens (default 32768; the GUI changes it and saves it here)
  *   python=      python.exe (default: the first one on PATH)
  *   port=8080
@@ -59,11 +60,12 @@
 #define WM_TRAY    (WM_APP + 4)
 #define WM_SHOWUI  (WM_APP + 5)      /* sent by a second paddock.exe */
 #define WM_GONE    (WM_APP + 6)      /* the server exited after it was ready */
-#define WM_VARIANT (WM_APP + 7)      /* a variant switch finished: wParam 1 ok */
+#define WM_VARIANT (WM_APP + 7)      /* a variant switch finished: wParam 1 ok, lParam 0 normal 1 uncensored 2 cyber */
 #define ID_OPEN 1
 #define ID_NORMAL 2
 #define ID_UNCENSORED 3
-#define ID_QUIT 4
+#define ID_CYBER 4
+#define ID_QUIT 5
 #define S(v) ((int)((v) * g_sc + 0.5))
 #define WIN_W S(480)
 #define WIN_H S(230)
@@ -156,7 +158,9 @@ static void first_run_ini(void) {
                 L"model=\n"
                 L"; overlay GGUF of the uncensored variant: turns on the normal/uncensored switch\n"
                 L"uncensored=\n"
-                L"; variant loaded at start: normal or uncensored (the switch remembers the last one)\n"
+                L"; overlay GGUF of the cybersecurity variant: a third choice of the switch\n"
+                L"cyber=\n"
+                L"; variant loaded at start: normal, uncensored or cyber (the switch remembers the last one)\n"
                 L"variant=normal\n"
                 L"; context size in tokens: 8192, 16384, 32768 or 65536 (the GUI changes it and saves it here)\n"
                 L"ctx=32768\n"
@@ -214,7 +218,7 @@ static int find_server(wchar_t *out, DWORD n) {
 /* ---------- processes ---------- */
 static void start_server(void) {
     wchar_t py[MAX_PATH], script[MAX_PATH], model[MAX_PATH], ws[MAX_PATH], args[2048], cwd[MAX_PATH];
-    wchar_t unc[MAX_PATH], variant[32], extra[MAX_PATH + 64] = L"", ctxs[32], ctxarg[48] = L"";
+    wchar_t unc[MAX_PATH], cyb[MAX_PATH], variant[32], extra[2 * MAX_PATH + 96] = L"", ctxs[32], ctxarg[48] = L"";
     find_python(py, MAX_PATH);
     if (!find_server(script, MAX_PATH))
         fail(L"Non trovo engine\\py\\q4server.py: tieni paddock.exe in engine\\bin, nella cartella del repository.");
@@ -224,12 +228,18 @@ static void start_server(void) {
     CreateDirectoryW(ws, NULL);
     ini_get(L"args", L"", args, 2048);
     ini_get(L"uncensored", L"", unc, MAX_PATH);
+    ini_get(L"cyber", L"", cyb, MAX_PATH);
     ini_get(L"variant", L"normal", variant, 32);
     ini_get(L"ctx", L"", ctxs, 32);
     if (_wtoi(ctxs) >= 2048) _snwprintf(ctxarg, 48, L"--ctx %d", _wtoi(ctxs));
-    if (unc[0] && exists(unc))
-        _snwprintf(extra, MAX_PATH + 64, L"--uncensored \"%s\" --variant %s", unc,
-                   wcscmp(variant, L"uncensored") == 0 ? L"uncensored" : L"normal");
+    {   /* each overlay that exists turns on its variant; the start variant needs its overlay */
+        const int hu = unc[0] && exists(unc), hc = cyb[0] && exists(cyb);
+        const wchar_t *v = (hu && !wcscmp(variant, L"uncensored")) ? L"uncensored" : (hc && !wcscmp(variant, L"cyber")) ? L"cyber" : L"normal";
+        wchar_t a[MAX_PATH + 24] = L"", b[MAX_PATH + 24] = L"";
+        if (hu) _snwprintf(a, MAX_PATH + 24, L"--uncensored \"%s\"", unc);
+        if (hc) _snwprintf(b, MAX_PATH + 24, L"--cyber \"%s\"", cyb);
+        if (hu || hc) _snwprintf(extra, 2 * MAX_PATH + 96, L"%s %s --variant %s", a, b, v);
+    }
 
     /* the server's folder (engine\py\..) is its working folder: it finds bin\q4e.dll and work\ from there */
     wcsncpy(cwd, script, MAX_PATH);
@@ -422,26 +432,31 @@ static DWORD WINAPI switch_variant(LPVOID p) {
     char body[64], out[1024];
     _snprintf(body, sizeof body, "{\"variant\":\"%s\"}", v);
     int code = http("POST", "/api/variant", body, out, sizeof out, 300000);
-    if (code == 200) WritePrivateProfileStringW(APP, L"variant", strcmp(v, "uncensored") == 0 ? L"uncensored" : L"normal", g_ini);
-    PostMessageW(g_wnd, WM_VARIANT, code == 200, strcmp(v, "uncensored") == 0);
+    const int which = !strcmp(v, "uncensored") ? 1 : !strcmp(v, "cyber") ? 2 : 0;
+    if (code == 200) WritePrivateProfileStringW(APP, L"variant", which == 1 ? L"uncensored" : which == 2 ? L"cyber" : L"normal", g_ini);
+    PostMessageW(g_wnd, WM_VARIANT, code == 200, which);
     return 0;
 }
 
 static void tray_menu(void) {
     char info[65536];
-    int avail = 0, unc = 0;
+    int avail = 0, cavail = 0, cur = ID_NORMAL;
     if (g_ready && http("GET", "/api/info", NULL, info, sizeof info, 2000) == 200) {
         avail = strstr(info, "\"uncensored_available\": true") != NULL;
-        unc = strstr(info, "\"variant\": \"uncensored\"") != NULL;
+        cavail = strstr(info, "\"cyber_available\": true") != NULL;
+        if (strstr(info, "\"variant\": \"uncensored\"")) cur = ID_UNCENSORED;
+        else if (strstr(info, "\"variant\": \"cyber\"")) cur = ID_CYBER;
     }
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (g_ready ? 0 : MF_GRAYED), ID_OPEN, L"Apri paddock");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    UINT f = (g_ready && avail && !g_switching) ? 0 : MF_GRAYED;
-    AppendMenuW(m, MF_STRING | f | (unc ? 0 : MF_CHECKED), ID_NORMAL, L"Modello normale");
-    AppendMenuW(m, MF_STRING | f | (unc ? MF_CHECKED : 0), ID_UNCENSORED,
+    const UINT ok = (g_ready && !g_switching) ? 0 : MF_GRAYED;
+    AppendMenuW(m, MF_STRING | ok | ((avail || cavail) ? 0 : MF_GRAYED), ID_NORMAL, L"Modello normale");
+    AppendMenuW(m, MF_STRING | ok | (avail ? 0 : MF_GRAYED), ID_UNCENSORED,
                 avail ? L"Modello uncensored" : L"Modello uncensored (manca l'overlay in paddock.ini)");
-    CheckMenuRadioItem(m, ID_NORMAL, ID_UNCENSORED, unc ? ID_UNCENSORED : ID_NORMAL, MF_BYCOMMAND);
+    AppendMenuW(m, MF_STRING | ok | (cavail ? 0 : MF_GRAYED), ID_CYBER,
+                cavail ? L"Modello cyber" : L"Modello cyber (manca l'overlay in paddock.ini)");
+    CheckMenuRadioItem(m, ID_NORMAL, ID_CYBER, cur, MF_BYCOMMAND);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_QUIT, L"Esci e spegni il motore");
     SetMenuDefaultItem(m, ID_OPEN, FALSE);
@@ -451,12 +466,12 @@ static void tray_menu(void) {
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, g_wnd, NULL);
     DestroyMenu(m);
     if (cmd == ID_OPEN) open_ui();
-    else if ((cmd == ID_NORMAL && unc) || (cmd == ID_UNCENSORED && !unc)) {
+    else if ((cmd == ID_NORMAL || cmd == ID_UNCENSORED || cmd == ID_CYBER) && cmd != cur) {
         g_switching = 1;
         tray_status(L"paddock: cambio del modello\u2026");
         tray_tip(L"Cambio del modello", L"Ricarico il motore con l'altra variante: circa un minuto. "
                                         L"Le chat in corso finiscono prima.");
-        CloseHandle(CreateThread(NULL, 0, switch_variant, cmd == ID_UNCENSORED ? "uncensored" : "normal", 0, NULL));
+        CloseHandle(CreateThread(NULL, 0, switch_variant, cmd == ID_UNCENSORED ? "uncensored" : cmd == ID_CYBER ? "cyber" : "normal", 0, NULL));
     } else if (cmd == ID_QUIT) {
         g_quitting = 1;
         DestroyWindow(g_wnd);
@@ -573,7 +588,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_switching = 0;
         tray_status(L"paddock: motore acceso");
         tray_tip(w ? L"Modello cambiato" : L"Cambio non riuscito",
-                 w ? (l ? L"Ora risponde la variante uncensored." : L"Ora risponde la variante normale.")
+                 w ? (l == 1 ? L"Ora risponde la variante uncensored." : l == 2 ? L"Ora risponde la variante cyber." : L"Ora risponde la variante normale.")
                    : L"Il motore non ha cambiato variante: guarda il log in %USERPROFILE%\\.paddock\\server.log.");
         return 0;
     case WM_GONE:

@@ -446,6 +446,71 @@ BAD_CALL_NOTE = ("[harness] Your last tool call could not be read: it was cut of
                  "so nothing was run. Write it again. Keep each call short: write a long file in parts "
                  "(write the first part, then add the rest with edit).")
 LENGTH_CONTINUE = 2               # continuations of a generation cut by the token limit (the last closes reasoning)
+
+# Sampling as the Qwen4 model card recommends (Best Practices): with reasoning temperature 1.0, top_p 0.95, top_k 20;
+# without, temperature 0.7, top_p 0.8, top_k 20 and presence penalty 1.5. No greedy decoding. The card allows a
+# presence penalty of 0 to 2 against endless repetition (higher values can mix languages): with reasoning paddock
+# uses a light one, set with --presence-penalty.
+PRESENCE_THINK = 0.5
+
+
+def sampling(thinking, args=None):
+    """(temperature, top_p, top_k, presence penalty) for a generation with or without reasoning."""
+    if thinking:
+        return 1.0, 0.95, 20, getattr(args, "presence_penalty", PRESENCE_THINK)
+    return 0.7, 0.8, 20, 1.5
+
+
+# A 4-bit model can fall into a generation loop: the same block of text written again and again (a wordlist in a
+# file, a paragraph of reasoning). The end of the generation is checked for an exact repetition of a block of up
+# to REP_MAX_PERIOD tokens covering REP_SPAN tokens; the generation then stops instead of running to the limit.
+REP_SPAN = 640
+REP_MAX_PERIOD = 400
+REP_EVERY = 64                    # tokens between two checks
+LOOP_RETRIES = 2                  # loops sent back to the model in one message before the work ends
+LOOP_NOTE = (
+    "[paddock harness: your output started repeating the same text over and over (a generation loop) and was "
+    "stopped.%s Do not write the repeated part again. %s]"
+)
+LOOP_HINT_TOOL = (" The tool call was not run.", "If you were writing a long list or file, produce it with a short "
+                  "program instead (a loop, a range, a wordlist read from a file), and keep each call short.")
+LOOP_HINT_TEXT = ("", "In one line, say what you are trying to establish; then make one concrete tool call or give "
+                      "your answer.")
+
+
+def _repeat_period(gen):
+    """The length of the block repeated at the end of gen when it covers at least REP_SPAN tokens, else 0."""
+    n = len(gen)
+    for p in range(1, REP_MAX_PERIOD + 1):
+        span = max(REP_SPAN, 3 * p)
+        if span > n:
+            break
+        if gen[n - span:n - p] == gen[n - span + p:]:
+            return p
+    return 0
+
+
+# The calls already made survive compaction in a log of the harness, and a call that repeats an earlier one gets
+# a note: after a compaction a model tends to run again what it already ran (the same grep, the same probe). Only
+# the same call counts, and only when no file was written or edited since (then running it again is a new test).
+LEDGER_MAX = 200
+LEDGER_IN_SUMMARY = 40
+DUP_TOOLS = {"shell", "visit_page", "search"}
+CHANGE_TOOLS = {"write", "edit"}
+DUP_NOTE = ("[paddock harness: you already made this call, or an almost identical one, earlier in this task "
+            "(%s, %s). Unless something changed since, it tells you nothing new. Do not repeat attempts: use what "
+            "you already found, or try something really different.]")
+
+
+def _call_sig(name, args):
+    """A normalized text of a call, to compare attempts: the working-directory prefix and spacing removed."""
+    if isinstance(args, dict):
+        main = args.get("command") or args.get("url") or args.get("query") or args.get("pattern") \
+            or json.dumps(args, sort_keys=True, ensure_ascii=False)
+    else:
+        main = str(args)
+    main = re.sub(r"^\s*(cd|Set-Location)\s+(\"[^\"]*\"|'[^']*'|\S+)\s*(;|&&)\s*", "", str(main), flags=re.I)
+    return name + " " + re.sub(r"\s+", " ", main).strip().lower()
 AUTO_COMPACT_PERCENT = 0.85      # as ds4-agent: compact when the context is 85% full...
 AUTO_COMPACT_MIN_FREE = 8192     # ...or when fewer than min(8192, ctx/8) tokens are free
 IDLE_COMPACT_AFTER = 120         # seconds without engine work before idle compaction
@@ -806,7 +871,7 @@ class Agent:
             self.pending[sid] = [m for m in q if m["id"] != mid]
             return self.pending_of(sid)
 
-    def _next_queued(self, s, r, temperature=0.6, max_tokens=4096):
+    def _next_queued(self, s, r, temperature=None, max_tokens=4096):
         """Starts the first queued message once a run ends; a run the user stopped leaves the queue waiting."""
         if r.cancel.is_set():
             return
@@ -889,6 +954,18 @@ class Agent:
     def _user_turn(self, text):
         return self._enc("<|im_start|>user\n") + self._enc(_neutralize(text)) + self._enc("<|im_end|>\n")
 
+    def _turn_tokens(self, tokens):
+        """The tokens of the assistant turn that tokens ends with (what it wrote so far), for the presence penalty."""
+        pat = getattr(self, "_ao_pat", None)
+        if pat is None:
+            pat = self._ao_pat = self._enc("<|im_start|>assistant")
+        n = len(pat)
+        lo = max(0, len(tokens) - 65536)
+        for i in range(len(tokens) - n, lo - 1, -1):
+            if tokens[i:i + n] == pat:
+                return tokens[i + n:]
+        return []
+
     def _close_assistant(self):
         return [self.srv.tok.im_end] + self._enc("\n")
 
@@ -906,8 +983,12 @@ class Agent:
         ctx = srv.args.ctx
         if len(c.tokens) >= ctx - 64:
             raise ValueError("il contesto è pieno (%d di %d token): usa /compact o apri una nuova chat" % (len(c.tokens), ctx))
-        temp = opts["temperature"] if temp is None else temp
-        smp = (temp, 0.95, 20, int(time.time() * 1000) & 0x7FFFFFFF)
+        t_def, top_p, top_k, pres = sampling(c.effort != "off" and not quiet, srv.args)
+        if quiet:
+            pres = 0.0      # a summary repeats the conversation's names and words: no penalty for that
+        temp = opts.get("temperature") if temp is None else temp
+        temp = t_def if temp is None else temp
+        smp = (temp, top_p, top_k, int(time.time() * 1000) & 0x7FFFFFFF)
         max_new = max(1, min(max_new or opts["max_tokens"], ctx - len(c.tokens) - 2))
         cancel = opts["cancel"]
         label = "compattazione" if quiet else ((c.role or "agente") if c.aid else "chat")
@@ -922,6 +1003,7 @@ class Agent:
                 if not quiet:
                     emit({"type": "prefill", "tokens": len(c.tokens) - (len(h) if resume else 0)})
                 t0 = time.time()
+                e.set_presence(pres, self._turn_tokens(c.tokens))     # what this assistant turn wrote so far
                 nxt, fed = e.prefill(c.tokens, smp, cancel if prio == q4sched.BACKGROUND else None)
                 t1 = time.time()
                 restored = e.restored
@@ -979,14 +1061,17 @@ class Agent:
                     gen.append(nxt)
                     route(dec.decode(tok.token_bytes(nxt)))
                     nxt = e.step(nxt, smp)
-                if finish == "length":
+                    if len(gen) >= REP_SPAN and len(gen) % REP_EVERY == 0 and _repeat_period(gen):
+                        finish = "loop"
+                        break
+                if finish in ("length", "loop"):
                     # the engine may hold a token past gen (a speculative one): keep it, so that a continuation
                     # extends what the engine holds instead of reading the whole conversation again
                     done = c.tokens + gen
                     extra = e.hist[len(done):] if e.hist[:len(done)] == done else []
                     nxt = e.pending[0] if e.pending else nxt     # sampled, not fed yet
                     if nxt in srv.stop_ids:
-                        finish = "stop"
+                        finish = "stop" if finish == "length" else finish
                     else:
                         extra = extra + [nxt]          # a continuation then feeds just this token
                     for t in extra:
@@ -995,7 +1080,7 @@ class Agent:
                     e.pending = []
                 route(dec.decode(b"", final=True), final=True)
                 t2 = time.time()
-        if finish == "steered" and mode == "reasoning":
+        if finish in ("steered", "loop") and mode == "reasoning":
             gen = gen + self._enc("\n</think>\n\n")      # close the reasoning cut short
         c.tokens = c.tokens + gen
         c.open = True
@@ -1054,12 +1139,15 @@ class Agent:
             src = base[:head_n] + self._user_turn("Conversation so far:\n\n" + cut) + req + opener
         tmp = Conv(c.kind, "off", c.workspace, [], tokens=src)
         emit({"type": "compacting", "how": how, "tokens": before})
-        buf, _, finish = self._generate(tmp, emit, opts, temp=0.0, max_new=budget, prio=prio, quiet=True)
+        buf, _, finish = self._generate(tmp, emit, opts, max_new=budget, prio=prio, quiet=True)
         summary = buf["content"].strip()
         if finish == "cancelled" or len(summary) < 40:
             if how != "idle":
                 emit({"type": "notice", "text": "Compattazione non riuscita: la conversazione resta com'era."})
             return False
+        log = self._ledger_text(c)
+        if log:
+            summary += "\n\n" + log
         # verbatim tail: the latest whole turns, starting at a user turn, within ctx/10 tokens
         segs = [x for x in text.split("<|im_start|>") if x]
         segs = [re.sub(r"<think>.*?</think>", "<think></think>", x, flags=re.S) for x in segs]
@@ -1275,8 +1363,15 @@ class Agent:
             else:
                 ok, out = self._exec(s, c, name, args, emit, opts)
             emit({"type": "tool_result", "id": cid, "ok": ok, "output": out, "denied": not allowed})
+            good = ok and not _looks_failed(name, out)
+            dup = self._ledger_match(c, name, args) if allowed and name in DUP_TOOLS else None
+            if dup:
+                out = out + "\n\n" + DUP_NOTE % dup
+                emit({"type": "notice", "text": "Azione già fatta prima in questo lavoro: avvisato il modello."})
+            if allowed and not opts["cancel"].is_set():
+                self._ledger_add(c, name, args, good)
             results.append(out)
-            oks.append(ok and not _looks_failed(name, out))
+            oks.append(good and not dup)
         note = after(oks) if after else ""
         if note and results:
             results[-1] = results[-1] + "\n\n" + note
@@ -1285,6 +1380,34 @@ class Agent:
             c.tokens = c.tokens + self._tool_turn(r)
         c.tokens = c.tokens + self._assistant_open(c)
         c.open = True
+
+    # ---- the log of the calls made: repeated attempts, and what survives compaction ----
+    def _ledger_add(self, c, name, args, ok):
+        log = getattr(c, "ledger", None)
+        if log is None:
+            log = c.ledger = []
+        n = (log[-1]["n"] + 1) if log else 1
+        log.append({"n": n, "name": name, "sig": _call_sig(name, args)[:400], "ok": ok})
+        del log[:-LEDGER_MAX]
+
+    def _ledger_match(self, c, name, args):
+        """(which call, how it went) of an earlier call this one repeats, or None."""
+        sig = _call_sig(name, args)[:400]
+        for e in reversed(getattr(c, "ledger", None) or []):
+            if e["name"] in CHANGE_TOOLS:
+                return None                # files changed since: the same command can give something new
+            if e["sig"] == sig:
+                return ("call #%d" % e["n"], "it worked" if e["ok"] else "it failed")
+        return None
+
+    def _ledger_text(self, c):
+        log = (getattr(c, "ledger", None) or [])[-LEDGER_IN_SUMMARY:]
+        if not log:
+            return ""
+        lines = ["- #%d %s: %s" % (e["n"], "ok" if e["ok"] else "FAILED",
+                                   e["sig"] if len(e["sig"]) <= 160 else e["sig"][:157] + "...") for e in log]
+        return ("Tool calls already made in this task (log kept by the harness, oldest first; do not run them "
+                "again, use their results or try something different):\n" + "\n".join(lines))
 
     def _forced_call(self, s, c, name, args, emit, opts):
         """A tool call the user asked for with a /command: written into the open assistant turn as if the model
@@ -1305,7 +1428,7 @@ class Agent:
         final = ""
         types = self._types(c)
         state = {"recent": []}
-        bad_calls = 0
+        bad_calls = loops = 0
         for step in range(max_steps + 1):
             if self._needs_compact(c, opts["max_tokens"] // 4):
                 self._compact(s, c, emit, opts, "auto")
@@ -1329,6 +1452,15 @@ class Agent:
             if finish == "length" and not tool_text:
                 emit({"type": "notice", "text": "Il modello ha esaurito i token di questo passo senza agire: "
                                                 "scrivi «continua» per riprendere."})
+            if finish == "loop":
+                emit({"type": "notice", "text": "Il modello stava ripetendo lo stesso testo: generazione fermata."})
+                if c.tools and loops < LOOP_RETRIES and not opts["cancel"].is_set():
+                    loops += 1
+                    note = LOOP_NOTE % (LOOP_HINT_TOOL if tool_text else LOOP_HINT_TEXT)
+                    c.tokens = c.tokens + self._close_assistant() + self._tool_turn(note) + self._assistant_open(c)
+                    c.open = True
+                    continue
+                return final
             if finish == "steered":
                 if self._take_steer(s, c, emit, opts):
                     continue
@@ -1407,7 +1539,7 @@ class Agent:
         c.tokens = c.tokens + (self._close_assistant() if c.open else []) + turn + self._assistant_open(c)
         c.open = True
 
-    def start(self, s, message, auto_approve=None, temperature=0.6, max_tokens=4096):
+    def start(self, s, message, auto_approve=None, temperature=None, max_tokens=4096):
         """Starts working on a user message in a background thread; returns its Run."""
         with self.lock:
             r = self.runs.get(s.id)
@@ -1591,7 +1723,7 @@ class Agent:
             if d["type"] == "compact":
                 items.append(dict(d))
             r.emit(d)
-        opts = {"temperature": 0.0, "max_tokens": 4096, "cancel": sched.preempt}
+        opts = {"temperature": None, "max_tokens": 4096, "cancel": sched.preempt}
         old, old_open = list(c.tokens), c.open
         try:
             ok = self._compact(s, c, ev, opts, "idle", prio=q4sched.BACKGROUND)

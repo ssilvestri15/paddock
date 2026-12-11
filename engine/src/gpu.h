@@ -131,6 +131,7 @@ typedef struct {
     float temperature, top_p;
     uint32_t top_k;
     uint32_t seed;
+    float presence;                /* presence penalty: subtracted from the logits of the tokens marked as seen */
     float ple_emb[2048];
 } q4e_tok_in;
 typedef struct {
@@ -148,6 +149,9 @@ void q4e_gpu_graph_launch(q4e_gpu *g, int head);   /* head 0: prompt token, no l
 void q4e_gpu_graph_sync(q4e_gpu *g);
 /* Copies the last logits computed by the graph (n_vocab floats). */
 void q4e_gpu_get_logits(q4e_gpu *g, float *logits);
+/* Presence penalty: sets the penalty and the tokens already present (the sampler then marks each token it
+ * samples). n = 0 clears them. */
+void q4e_gpu_set_presence(q4e_gpu *g, float presence, const int32_t *ids, int n);
 
 /* ---- MTP speculative decoding (env Q4E_MTP=1 at q4e_gpu_new: the nextn layer goes to the GPU) ----
  * Verify: the batch graph on 2 tokens (batch_in tokens[0..1], pos0, ple_emb[0..1]) with an output head

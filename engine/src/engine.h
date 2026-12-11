@@ -63,6 +63,8 @@ void q4e_engine_feed(q4e_engine *e, const int32_t *toks, uint32_t n);
  * q4e_engine_step: the samples depend only on the logits, the seed and the position. */
 int q4e_engine_step_spec(q4e_engine *e, int32_t token, const q4e_sampling *s, int32_t *out, float *prob);
 int q4e_engine_mtp(const q4e_engine *e);
+/* Presence penalty for the next samples, with the tokens already present (n = 0: none). */
+void q4e_engine_set_presence(q4e_engine *e, float presence, const int32_t *ids, int n);
 void q4e_engine_stats_get(const q4e_engine *e, q4e_engine_stats *s);
 void q4e_engine_stats_reset(q4e_engine *e);
 

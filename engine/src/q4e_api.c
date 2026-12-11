@@ -31,6 +31,8 @@ API int q4e_api_step_spec(void *e, int32_t token, float temperature, float top_p
     return q4e_engine_step_spec((q4e_engine *)e, token, &s, out, prob);
 }
 API int q4e_api_mtp(void *e) { return q4e_engine_mtp((q4e_engine *)e); }
+/* Presence penalty for the next samples; ids: the tokens already present in the text being generated. */
+API void q4e_api_set_presence(void *e, float presence, const int32_t *ids, int n) { q4e_engine_set_presence((q4e_engine *)e, presence, ids, n); }
 /* Feeds n tokens; returns the token sampled after the last one. */
 API int32_t q4e_api_feed(void *e, const int32_t *tokens, int n, float temperature, float top_p, uint32_t top_k, uint32_t seed) {
     q4e_sampling s = { temperature, top_p, top_k, seed };
