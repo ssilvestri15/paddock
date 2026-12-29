@@ -168,6 +168,45 @@ def _ck(r, what):
         raise RuntimeError(what)
 
 
+def defrag(min_free=64 << 20):
+    """A compacting collector for PyTorch's VRAM. A block goes back to the driver only when nothing is left in it, so a
+    few small tensors (weights uploaded during a prefill, states) can hold GBs. Every tensor in a block that is less
+    than half used goes to the CPU, the blocks are freed, and the tensors come back next to each other; all the views
+    of a storage follow it. Nothing may hold raw addresses (captured graphs) meanwhile, and the
+    caller renews the addresses it keeps. Returns the bytes freed, 0 when nothing was moved."""
+    import gc, bisect, warnings
+    gc.collect(); torch.cuda.synchronize(); torch.cuda.empty_cache()
+    r0 = torch.cuda.memory_reserved()
+    if r0 - torch.cuda.memory_allocated() < min_free:
+        return 0
+    segs = sorted((s["address"], s["address"] + s["total_size"]) for s in torch.cuda.memory_snapshot()
+                  if s["allocated_size"] * 2 < s["total_size"])
+    starts = [a for a, _ in segs]
+    found = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")              # isinstance on deprecated module attributes
+        for t in gc.get_objects():
+            if issubclass(type(t), torch.Tensor) and t.is_cuda and t.layout == torch.strided:
+                p = t.untyped_storage().data_ptr()
+                k = bisect.bisect_right(starts, p) - 1
+                if p and k >= 0 and p < segs[k][1]:
+                    found.setdefault(p, []).append(t)
+    moved = []
+    while found:
+        _, ts = found.popitem()
+        host = ts[0].untyped_storage().cpu()
+        moved.append((host, [(t, t.storage_offset(), t.size(), t.stride()) for t in ts]))
+        for t in ts:
+            t.data = torch.empty(0, dtype=t.dtype, device=t.device)
+        del t, ts
+    torch.cuda.empty_cache()
+    for host, ts in sorted(moved, key=lambda m: -m[0].nbytes()):
+        dev = host.cuda()
+        for t, off, size, stride in ts:
+            t.data = torch.empty(0, dtype=t.dtype, device="cuda").set_(dev, off, size, stride)
+    return max(1, r0 - torch.cuda.memory_reserved()) if moved else 0
+
+
 class Fused(One):
     """One graph per token, and the trunk in the fused kernels (MQA layers still in PyTorch)."""
 
@@ -499,6 +538,24 @@ class Fused(One):
                     return super().feed(ids, chunk)
                 finally:
                     self._gx_on(per)
+            if self.static_live:
+                self._from_static()
+            pos, st = self.pos, {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()}
+            try:
+                lg = super().feed(ids, chunk)
+                if torch.cuda.mem_get_info()[0] < 5e8:      # blocks left by short prompts pile up to a full VRAM
+                    torch.cuda.empty_cache()
+                return lg
+            except torch.OutOfMemoryError:       # tighter than the estimate above: again, without the experts in VRAM
+                print(f"nano: VRAM piena leggendo {len(ids)} token, riprovo senza esperti in VRAM", flush=True)
+            self._pref_drop()
+            self.pos, self.gdp_state = pos, st
+            st = None
+            self._gx_off()
+            try:
+                return super().feed(ids, chunk)
+            finally:
+                self._gx_on(per)
         return super().feed(ids, chunk)
 
     def _gx_off(self):
@@ -508,15 +565,34 @@ class Fused(One):
                 self.lib.nano_io_set(L, e, 0, fi, a0)
         self.gx, self.gpu_set, self.gslot, self.gh = {}, {}, {}, None
         self._drop_graphs()
-        torch.cuda.empty_cache()
+        self._compact()         # the states just copied out landed in the holes of the experts' blocks
+
+    def _compact(self):
+        """Compacts the VRAM. Only with no graphs captured: they hold raw addresses. The static buffers of the last
+        capture are dropped (_alloc makes them again), then defrag() moves what is left."""
+        if self.static_live:
+            self._from_static(); self.static_live = False
+        self.sS, self.sT, self._tails, self.fb, self.rw, self.ww = {}, {}, {}, {}, {}, {}
+        self.segbuf = self.logits_dev = self.x_in = self.acc_in = None
+        if defrag():
+            for e in self.W.values():          # the GEMV descriptors on the GPU hold the addresses of their matrix
+                if isinstance(e, tuple) and e[0] == "fp4" and len(e) == 5:
+                    e[3][0, :3] = torch.tensor([e[1].data_ptr(), e[2].data_ptr(), e[4].data_ptr()], device=self.dev)
+
+    def _gx_fit(self, per, keep):
+        nmoe = len([1 for _, _, _, fk in self.m.blocks if fk == "E"])
+        room = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        n = max(0, min(per, int((room - keep * 2**30) / (nmoe * 3342336))))
+        if n < per:
+            print(f"nano: {n} esperti per strato in VRAM invece di {per} ({room / 2**30:.1f} GB disponibili)", flush=True)
+        return n
 
     def _gx_on(self, per):
-        torch.cuda.empty_cache()                # the prefill's activations, before the experts come back
+        self._compact()                         # the prefill's activations, before the experts come back
         # only as many as leave ~0.5 GB free: a longer context holds more VRAM (attention caches), and a GPU that
         # runs out falls back to system memory, several times slower than computing those experts on the CPU
-        nmoe = len([1 for _, _, _, fk in self.m.blocks if fk == "E"])
-        fit = int((torch.cuda.mem_get_info()[0] - 0.5 * 2**30) / (nmoe * 3342336))
-        per = max(0, min(per, fit))
+        # (what is reserved and not allocated counts as free: the experts fill it)
+        per = self._gx_fit(per, 0.8)
         self.gx_now = per
         if per == 0:
             self._drop_graphs()

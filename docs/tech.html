@@ -51,7 +51,7 @@
       <div class="card"><div class="ico">4</div><h3>Small formats, measured</h3>
         <p>The trunk stays in FP8; the experts' up projection as released (MXFP4), the down projection in a 2-bit format fitted with an importance matrix. The output head is screened in 4 bits on the GPU and only its top rows are read exactly, in FP8 from mapped host memory, so the VRAM goes to experts.</p></div>
       <div class="card"><div class="ico">L</div><h3>Prompts read layer by layer</h3>
-        <p>A long prompt goes through each MoE layer once, all its tokens together. The cold experts are read ahead in ~16 MB requests of neighbours (the encrypted SSD serves those at ~4.8 GB/s, against 1.6–2.9 GB/s for single experts) and computed on the GPU in bf16 batches: ~180 tok/s, against 49 before. The attention keeps 32,768 positions; the decode reads only the 2,048 its indexer picks.</p></div>
+        <p>A long prompt goes through each MoE layer once, all its tokens together. The cold experts are read ahead in ~16 MB requests of neighbours (the encrypted SSD serves those at ~4.8 GB/s, against 1.6–2.9 GB/s for single experts) and computed on the GPU in bf16 batches: ~180 tok/s, against 49 before. The attention keeps 131,072 positions, of which each token reads only the 2,048 its indexer picks.</p></div>
       <div class="card"><div class="ico">⇆</div><h3>Same app, another chat format</h3>
         <p>An adapter turns each conversation into Nano's own format and Nano's answers, reasoning and tool calls back, so the server, the agent and the APIs need no change. Snapshots of the recurrent state let a chat resume without being read again.</p></div>
     </div>

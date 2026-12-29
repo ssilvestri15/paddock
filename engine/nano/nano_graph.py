@@ -129,6 +129,11 @@ class Graphed(NF.Fast):
         self.io_fns = fns
         arr = (ctypes.c_wchar_p * len(fns))(*fns)
         self.io_ent = {}
+        # the cache never takes the last NANO_RESERVE GB: a long prompt needs 4-5 GB more, the other programs the rest
+        room = NF.ram_free() - float(os.environ.get("NANO_RESERVE", "7"))
+        if room < ram_gb:
+            ram_gb = max(3.0, room)
+            print(f"nano: RAM libera {NF.ram_free():.1f} GB, cache degli esperti ridotta a {ram_gb:.1f} GB", flush=True)
         n = int(ram_gb * 2**30 / (self.exp_bytes + 8192))
         if L_.nano_io_init(arr, len(fns), n):
             raise OSError("nano_io_init")
@@ -207,15 +212,23 @@ class Graphed(NF.Fast):
     def reset(self):
         super().reset()
         self.static_live = False
+        self._kvc = ()
 
     def prepare(self, gpu_experts=0, ram_gb=17.0):
         """Trunk on the GPU (a short prefill), gpu_experts of the most used experts per layer in VRAM, the paged
         cache of the others filled from the disk, the CUDA graphs. Returns a description."""
         t0 = time.time()
         self.head_fp8 = True
-        self.feed([1, 1784])
+        self.warming = True                # converts the trunk; the experts come once the paged cache is set up
+        try:
+            self.feed([1, 1784])
+        finally:
+            self.warming = False
         self.reset()
         torch.cuda.empty_cache()           # the trunk's conversion leaves GBs reserved and unused: back to the driver
+        if gpu_experts and hasattr(self, "_gx_fit"):       # the attention caches are allocated by now
+            self._compact()
+            gpu_experts = self._gx_fit(gpu_experts, 1.0)
         per = self.load_gpu_experts(gpu_experts)
         self.gx_per = per
         t1 = time.time()
@@ -228,22 +241,35 @@ class Graphed(NF.Fast):
 
     def snapshot(self):
         """A copy of the sequence state (GDP states, attention caches up to the position, position), to come back to
-        with restore(). The attention caches go to the CPU's RAM: at 32k positions they are ~0.34 GB."""
+        with restore(). The attention caches go to the CPU's RAM (~11.5 KB a position) in pieces that the snapshots
+        of one conversation share: only the positions after the last snapshot are copied."""
         if self.static_live:
             self._from_static()
         P = self.pos
         self._kv_alloc()
-        return (P, {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()},
-                {i: (self.sK[i][:P].cpu(), self.sV[i][:P].cpu(), self.sI[i][:P].cpu()) for i in self.sK})
+        kvc = getattr(self, "_kvc", ())                     # pieces (end, {layer: (K, V, I)}) that match the caches
+        P0 = kvc[-1][0] if kvc else 0
+        if P0 > P:
+            kvc, P0 = (), 0
+        if P > P0:
+            kvc = kvc + ((P, {i: (self.sK[i][P0:P].cpu(), self.sV[i][P0:P].cpu(), self.sI[i][P0:P].cpu()) for i in self.sK}),)
+        self._kvc = kvc
+        return (P, {i: (S.cpu(), {n: t.cpu() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()}, kvc)
 
     def restore(self, snap):
         pos, gs, kv = snap
         self.pos = pos
-        self.gdp_state = {i: (S.clone(), {n: t.clone() for n, t in tl.items()}) for i, (S, tl) in gs.items()}
+        self.gdp_state = {i: (S.to(self.dev), {n: t.to(self.dev) for n, t in tl.items()}) for i, (S, tl) in gs.items()}
         self._kv_alloc()
-        for i, (K, V, I) in kv.items():
-            self.sK[i][:pos].copy_(K, non_blocking=True); self.sV[i][:pos].copy_(V, non_blocking=True)
-            self.sI[i][:pos].copy_(I, non_blocking=True)
+        have, p0 = getattr(self, "_kvc", ()), 0
+        for n, piece in enumerate(kv):
+            end, d = piece
+            if not (n < len(have) and have[n] is piece):    # else the caches still hold it
+                for i, (K, V, I) in d.items():
+                    self.sK[i][p0:end].copy_(K); self.sV[i][p0:end].copy_(V); self.sI[i][p0:end].copy_(I)
+                have = ()
+            p0 = end
+        self._kvc = kv
         self.static_live = False
 
     def mqa(self, x, L):
@@ -261,14 +287,16 @@ class Graphed(NF.Fast):
         v = self.mm(x, a + "wv.weight")
         ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm")
         self.sK[L][P0:P].copy_(k); self.sV[L][P0:P].copy_(v); self.sI[L][P0:P].copy_(ik)
-        K, V = self.sK[L][:P].float(), self.sV[L][:P].float()
         sel = P > self.topk_kv
         if sel:
+            K, V = self.sK[L][:P], self.sV[L][:P]
             iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(T, self.ixH, self.ixD)
             iw = (x @ self.g(a + "indexer.weights_proj.weight").T) * (self.ixD ** -0.5 * self.ixH ** -0.5)
             I = self.sI[L][:P].float()
+        else:
+            K, V = self.sK[L][:P].float(), self.sV[L][:P].float()
         out = torch.empty(T, nh * hd, device=self.dev)
-        QB = int(os.environ.get("NANO_QB", "128"))
+        QB = int(os.environ.get("NANO_QB", "64" if sel else "128"))
         ar = torch.arange(P, device=self.dev)
         for s0 in range(0, T, QB):
             s1 = min(T, s0 + QB)
@@ -276,8 +304,14 @@ class Graphed(NF.Fast):
             if sel:
                 score = torch.einsum("th,ths->ts", iw[s0:s1], torch.relu(torch.einsum("thd,sd->ths", iq[s0:s1], I)))
                 score = score.masked_fill(~allowed, float("-inf"))
-                top = torch.topk(score, self.topk_kv, dim=-1).indices
-                allowed = allowed & torch.zeros_like(allowed).scatter_(1, top, True)
+                val, top = torch.topk(score, self.topk_kv, dim=-1)
+                del score, allowed
+                # only the selected keys and values, once for all heads (they share them): the memory does not grow
+                # with the context, where expanding K and V to 16 heads took 1 GB at 32k positions and 4 GB at 128k
+                a_ = torch.bmm(q[s0:s1], K[top].float().transpose(1, 2)) * hd ** -0.5                 # [qb, nh, topk]
+                a_ = torch.softmax(a_.masked_fill_((val == float("-inf"))[:, None], float("-inf")), -1)
+                out[s0:s1] = torch.bmm(a_, V[top].float()).reshape(s1 - s0, nh * hd)
+                continue
             o = F.scaled_dot_product_attention(q[s0:s1].transpose(0, 1)[None], K[None, None], V[None, None],
                                                attn_mask=allowed[None, None], scale=hd ** -0.5, enable_gqa=True)
             out[s0:s1] = o[0].transpose(0, 1).reshape(s1 - s0, nh * hd)

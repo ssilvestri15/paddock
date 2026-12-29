@@ -11,6 +11,10 @@ MAX_PER_SESSION = 4          # running jobs of one chat
 READ_MAX = 12000             # characters of output returned by one read (the newest ones)
 NOTE_TAIL = 1500             # characters of output in the note sent when a job ends
 
+# Put before every command: UTF-8 on the console, and in the files made with > and Out-File (Windows PowerShell writes
+# UTF-16 there, which compilers, scripts and the read tool take for binary)
+PS_UTF8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $PSDefaultParameterValues['Out-File:Encoding']='utf8'; "
+
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
@@ -70,7 +74,7 @@ class Jobs:
         try:
             job.proc = subprocess.Popen(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command],
+                 PS_UTF8 + command],
                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         except OSError:

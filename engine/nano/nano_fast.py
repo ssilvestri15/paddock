@@ -137,6 +137,19 @@ def _q4_as_fp8(x, imp=None, bs=32):
     return best.reshape(x.shape[0], -1).to(torch.float8_e4m3fn), bs[..., 0].to(torch.bfloat16)
 
 
+class _MEMSTAT(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [(n, ctypes.c_uint64) for n in (
+        "total", "avail", "page_total", "page_avail", "virt_total", "virt_avail", "ext")]
+
+
+def ram_free():
+    """GB of RAM that Windows can hand out now, or of commit when that is what is running out."""
+    m = _MEMSTAT(); m.len = ctypes.sizeof(m)
+    if not _k32.GlobalMemoryStatusEx(ctypes.byref(m)):
+        return 1e9
+    return min(m.avail, m.page_avail) / 2**30
+
+
 class _MB:
     buf = 0
     run = None          # _Run: the expert is part of a coalesced read, whose buffer goes back once all its experts did
@@ -375,6 +388,11 @@ class Fast(G.Gen):
         nearly all of them), so the SSD works while the layers before it compute."""
         if not self._m_paged():
             return
+        # up to 1.3 GB of pinned buffers per layer, two layers at a time: with little RAM left the experts are read
+        # when their layer needs them, a few at a time (slower, but Windows never runs out)
+        if ram_free() < float(os.environ.get("NANO_MINFREE", "3")):
+            self.n_nopref = getattr(self, "n_nopref", 0) + 1
+            return
         pref = self.__dict__.setdefault("_pref", {})
         on_gpu = self.gpu_set.get(L, ())
         cold = [e for e in range(512) if e not in on_gpu and (L, e) not in pref and not self.lib.nano_io_where(L, e)]
@@ -505,6 +523,9 @@ class Fast(G.Gen):
             elif k2 in self.cache:
                 self.cache.move_to_end(k2); self.n_hit += 1
                 ram.append((e, 0, [x.ctypes.data for x in self.cache[k2]]))
+            elif getattr(self, "warming", False) and not self.w.has(f"layers.{L}.experts.{e}.w1.weight"):
+                continue      # prepare's warm-up, before the paged cache: its output is thrown away, and with only
+                              # consolidated-trunk.safetensors (extract_trunk.py) this expert is not in the files
             else:
                 futs[e] = self.ssd.submit(self._ssd_load, k2)
         self.n_ssd += len(futs)
@@ -834,7 +855,7 @@ class Fast(G.Gen):
             full = torch.cat([prev, z], 0)                                    # [C-1+T, ch]
             w = self.g(a + f"{n}_conv1d.weight")                              # [ch, C]
             conv[n] = F.silu(F.conv1d(full.T[None], w[:, None, :], groups=w.shape[0])[0].T)
-            tails[n] = full[-(C - 1):]
+            tails[n] = full[-(C - 1):].clone()         # a view would keep the whole chunk in VRAM (up to 2 GB over the layers)
         q = F.normalize(conv["q"].reshape(T, H, K), dim=-1, eps=1e-6)
         k = F.normalize(conv["k"].reshape(T, H, N, K), dim=-1, eps=1e-6)
         v = conv["v"].reshape(T, H, N, V)
@@ -882,19 +903,51 @@ class Fast(G.Gen):
     def feed(self, ids, chunk=None):
         """A prompt: up to NANO_LMMIN tokens in chunks through every layer; a longer one layer-major (_feed_lm), each
         layer over up to NANO_LMT tokens at once, so its experts are read once, not once per chunk."""
-        lm, lmt = int(os.environ.get("NANO_LMMIN", "256")), int(os.environ.get("NANO_LMT", "8192"))
+        lm, lmt = int(os.environ.get("NANO_LMMIN", "256")), int(os.environ.get("NANO_LMT", "4096"))
         if lm and len(ids) > lm and chunk is None:
             if getattr(self, "static_live", False):
                 self._from_static()
-            lg = None
-            for i in range(0, len(ids), lmt):
-                lg = self._feed_lm(ids[i:i + lmt])
+            lg, i = None, 0
+            self._vram_cap()
+            while i < len(ids):
+                # the attention caches are written past pos and overwritten by a retry: only the GDP states need a copy
+                pos, st = self.pos, {k: (S.clone(), {n: t.clone() for n, t in tl.items()}) for k, (S, tl) in self.gdp_state.items()}
+                try:
+                    lg = self._feed_lm(ids[i:i + lmt])
+                    i += lmt
+                except torch.OutOfMemoryError:
+                    if lmt <= 512:
+                        raise
+                    lmt //= 2
+                    print(f"nano: VRAM piena leggendo il prompt, riprovo a blocchi di {lmt} token", flush=True)
+                    self._pref_drop()
+                    self.pos, self.gdp_state = pos, st
+                del st
+                torch.cuda.empty_cache()
+            torch.cuda.set_per_process_memory_fraction(1.0)     # only for long prompts: the decode is tight and steady
             return lg
         chunk = chunk or int(os.environ.get("NANO_PCHUNK", "400"))
         lg = None
         for i in range(0, len(ids), chunk):
             lg = self.step(ids[i:i + chunk])
         return lg
+
+    def _vram_cap(self):
+        """PyTorch may not take more than the VRAM free now: past it Windows would move GPU memory to the RAM without
+        an error (7,500 tokens at once: 8.5 GB there, minutes instead of seconds, the RAM exhausted)."""
+        free, total = torch.cuda.mem_get_info()
+        room = free + torch.cuda.memory_reserved() - float(os.environ.get("NANO_VRAMGAP", "0.25")) * 2**30
+        torch.cuda.set_per_process_memory_fraction(max(0.3, min(1.0, room / total)))
+
+    def _pref_drop(self):
+        """Read-aheads nobody used: their buffers back to the pool, and the pool back to Windows."""
+        for f in getattr(self, "_pref", {}).values():
+            try:
+                self._buf_put(f.result())
+            except Exception:
+                pass
+        self.__dict__.get("_pref", {}).clear()
+        self._pool_release()
 
     @torch.no_grad()
     def _feed_lm(self, ids):
@@ -944,13 +997,7 @@ class Fast(G.Gen):
                 S[c0:c1] = self.write(Sc, u, f"layers.{j}.ffn_connection.writer")
             del routed
         self.pos = base + T
-        for f in getattr(self, "_pref", {}).values():   # read-aheads nobody used: their buffers back to the pool
-            try:
-                self._buf_put(f.result())
-            except Exception:
-                pass
-        self.__dict__.get("_pref", {}).clear()
-        self._pool_release()
+        self._pref_drop()
         h = self.norm(self.read(S[-1:], "wide_residual_readout"), "norm.weight")
         lg = self.mm(h, "output.weight").float()
         self.logits_dev = lg

@@ -3,10 +3,15 @@
 The server starts the child the first time someone speaks and stops it after a while without use, so the model
 (about 2 GB of RAM) is not held while the engine works on its own. The GPU is left to the engine.
 
-The child reads one JSON request per line on stdin ({"path": audio file, "language": "it" or ""}) and writes one
-JSON line per answer ({"text": ..., "seconds": ...} or {"error": ...}).
+The child reads one JSON request per line on stdin ({"path": audio file, "language": "it" or "", "mode": "" or
+"live" or "phrase"}) and writes one JSON line per answer ({"text": ..., "seconds": ...} or {"error": ...}).
+
+Live dictation: Whisper's encoder always hears a 30 s window, about 5 s of CPU however short the audio. For the
+GUI's live text the window is cut to the audio heard (mode "live": the audio plus 1.5 s; "phrase", a phrase the
+user ended with a pause: at least 8 s), which brings one update to about a second. The shorter window makes
+Whisper repeat itself at the end, so the tokens are capped by the length of the audio and repeats are cut.
 """
-import glob, json, os, subprocess, sys, tempfile, threading, time
+import glob, json, os, re, subprocess, sys, tempfile, threading, time
 
 DEFAULT_MODEL = "openai/whisper-large-v3-turbo"
 IDLE_STOP = 600          # seconds without use before the child exits and frees its memory
@@ -77,7 +82,7 @@ class Voice:
                 self.last = time.time()
         threading.Thread(target=go, daemon=True).start()
 
-    def transcribe(self, audio, language="it"):
+    def transcribe(self, audio, language="it", mode=""):
         if not self.path:
             raise RuntimeError("manca il modello di trascrizione %s" % self.model)
         fd, tmp = tempfile.mkstemp(suffix=".audio")
@@ -88,7 +93,7 @@ class Voice:
                 if not (self.proc and self.proc.poll() is None):
                     self._start()
                 self.last = time.time()
-                self.proc.stdin.write(json.dumps({"path": tmp, "language": language}) + "\n")
+                self.proc.stdin.write(json.dumps({"path": tmp, "language": language, "mode": mode}) + "\n")
                 self.proc.stdin.flush()
                 line = self.proc.stdout.readline()
                 self.last = time.time()
@@ -117,6 +122,18 @@ def _load_audio(path):
     return np.concatenate(out) if out else np.zeros(0, dtype=np.float32)
 
 
+def _cut_repeats(t):
+    """Text without the loop a short window makes Whisper fall into: a run of the same word, or the start again."""
+    t = re.sub(r"\b(\w+)(?:[\s,.;:!?]+\1\b){2,}", r"\1", t, flags=re.I)
+    t = re.sub(r"(\b\w.{5,}?)(?:[\s,.;:!?]+\1){2,}(?=\W|$)", r"\1", t, flags=re.I | re.S)    # a fragment said again and again
+    k = min(18, len(t) // 2)
+    if k >= 6:
+        i = t.lower().find(t[:k].lower(), k)
+        if i > 0:
+            t = t[:i].rstrip(" ,;")
+    return t.strip()
+
+
 def serve(path, threads):
     # torchaudio is not needed (PyAV decodes the audio), and an install that does not match torch breaks the
     # import of transformers: hide it.
@@ -129,6 +146,32 @@ def serve(path, threads):
                                                             attn_implementation="sdpa").eval()
     # int8 weights for the linear layers: about twice as fast on the CPU, same transcripts in our tests
     model = torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+    from transformers.modeling_outputs import BaseModelOutput
+    import numpy as np
+    enc = model.model.encoder
+    full_pos, full_n = enc.embed_positions.weight.data, enc.config.max_source_positions
+
+    def window(n):         # the encoder's window, in positions (1 = 20 ms): its check and its position table follow
+        enc.config.max_source_positions = n
+        enc.embed_positions.weight.data = full_pos[:n]
+        enc.embed_positions.num_embeddings = n
+
+    def short(wav, lang, mode):
+        sec = len(wav) / 16000
+        total = sec + 1.5 if mode == "live" else max(sec + 2.0, 8.0)
+        wav = np.concatenate([wav, np.zeros(int(16000 * total) - len(wav), dtype=np.float32)])
+        n = min(full_n, len(wav) // 320)
+        feats = proc(wav, sampling_rate=16000, return_tensors="pt").input_features[:, :, :2 * n]
+        try:
+            window(n)
+            with torch.inference_mode():
+                hid = enc(feats).last_hidden_state
+                ids = model.generate(encoder_outputs=BaseModelOutput(last_hidden_state=hid), language=lang or None,
+                                     task="transcribe", max_new_tokens=int(8 * sec) + 8)
+        finally:
+            window(full_n)
+        return _cut_repeats(proc.batch_decode(ids, skip_special_tokens=True)[0])
+
     print(json.dumps({"ready": True}), flush=True)
     for line in sys.stdin:
         try:
@@ -137,6 +180,11 @@ def serve(path, threads):
             wav = _load_audio(req["path"])
             if len(wav) < 1600:
                 print(json.dumps({"text": "", "seconds": 0, "audio": 0}), flush=True)
+                continue
+            if req.get("mode") in ("live", "phrase") and len(wav) <= 26 * 16000:
+                text = short(wav, req.get("language"), req["mode"])
+                print(json.dumps({"text": text, "seconds": round(time.time() - t0, 2),
+                                  "audio": round(len(wav) / 16000, 1)}, ensure_ascii=False), flush=True)
                 continue
             texts = []
             for i in range(0, len(wav), 30 * 16000):          # Whisper hears 30 s at a time

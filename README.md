@@ -13,8 +13,9 @@ machine. That's paddock.
 On my laptop Nano writes at **27-31 tokens per second** on new text, and up to
 40 when the experts it needs are already cached, from the official weights,
 even though its experts take **37 GB** and don't fit in the RAM: they are paged
-from the SSD like virtual memory. It keeps a **32k context**, uses about 16 GB of
-RAM and reads prompts at about 180 tokens per second.
+from the SSD like virtual memory. It keeps a **128k context**, uses about 16 GB of
+RAM and reads prompts at 100-180 tokens per second. Over an 8-hour agent run
+of 460,000 generated tokens it averaged 26 tokens per second.
 
 paddock also runs a smaller model, Qwen4-35B-A3B, and you switch between the
 two from the app. Qwen4 writes at about **48 tokens per second**, reads long
@@ -43,8 +44,14 @@ Long prompts are read layer by layer: each MoE layer runs once over the whole
 prompt, its cold experts are read ahead in ~16 MB requests of neighbouring
 experts (the encrypted SSD serves those at about 4.8 GB/s, against 1.6-2.9 GB/s
 for single experts) and computed on the GPU in bf16 batches. The attention keeps
-bf16 caches for 32,768 positions, and the decode reads at most the 2,048
-positions its indexer picks.
+bf16 caches for 131,072 positions (1.4 GB), and both the prompt reader and the
+decode use at most the 2,048 positions its indexer picks. The experts kept in
+VRAM make room for a long chat, and a compacting collector gives back the video
+memory that fragmentation would hold.
+
+The state of each chat is saved to disk as it grows, only the new part each
+time, so a chat goes on after a restart without being read again: 9,000 tokens
+come back in 0.3 seconds, against about a minute to read them.
 
 The whole token runs as one CUDA graph. The routed experts are handed to the
 CPU right after the router reads its input, so the CPU computes them while the

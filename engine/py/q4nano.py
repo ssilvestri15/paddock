@@ -22,7 +22,11 @@ os.environ.setdefault("NANO_CORES", "3")                   # the CPU experts on 
 os.environ.setdefault("GRID", "fp4")
 os.environ.setdefault("TRUNK4", "all")
 os.environ.setdefault("TRUNK4X", "none")
-NANO_POS = 32768                                            # positions of the attention caches (bf16, ~0.34 GB)
+NANO_POS = int(os.environ.get("NANO_POS", "131072"))        # positions of the attention caches (bf16, 11.5 KB each:
+                                                            # 1.41 GB; the experts kept in VRAM make room for them)
+NANO_ROOM = 256                                             # positions kept free at the end of the caches
+# Mistral recommends min-p 0.005; ds4 uses 0.05 on Nano, which cuts the stray words in other languages
+NANO_MIN_P = float(os.environ.get("NANO_MIN_P", "0.05"))
 import nano_ref as R, nano_gen as G, nano_graph as NG      # noqa: E402
 import nano_one as NO                                       # noqa: E402
 
@@ -41,7 +45,7 @@ _BLOCKED0 = {k: set(v) for k, v in R.BLOCKED.items()}    # the default block, pu
 class NanoEngine:
     MAX_SNAPS = 3
 
-    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None):
+    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None):
         self.qtok = qtok
         # edit: the abliteration of NemoChonk-Nano-95B-A7B-Uncensored (abliteration_edit.safetensors), applied to the
         # residual writers at load (nano_fast._edit_map). It was made on the model as released, so no expert is
@@ -63,7 +67,7 @@ class NanoEngine:
             torch.set_num_threads(1)         # torch's CPU ops are tiny here: its thread pool only competes with the experts'
             self.g = NO.Fused(nano_dir, max_pos=NANO_POS, threads=12, mexp=mexp)
             # experts in VRAM (--nano-gpu-experts, 32 per layer by default): the exact output head lives in mapped host
-            # memory, which leaves room for them next to 32k positions of attention caches
+            # memory, which leaves room for them next to the attention caches
         else:
             self.g = NG.Graphed(nano_dir, max_pos=NANO_POS)
         msg = self.g.prepare(gpu_experts=gpu_experts, ram_gb=ram_gb)
@@ -88,12 +92,23 @@ class NanoEngine:
         self.presence = (0.0, [])
         self.n_tok, self.t_dec = 0, 0.0
         self.gen = torch.Generator().manual_seed(int(time.time()))
+        self.states = None         # q4nstate.NanoStates: the states of the chats on disk
+        if states and states[1] > 0:
+            import q4nstate
+            # valid only for the same weights and the same way of computing with them
+            tag = "|".join(["ns1", os.path.abspath(nano_dir), str(os.path.exists(os.path.join(mexp, "experts_m.json"))), edit or "",
+                            str(sorted((k, sorted(v)) for k, v in R.BLOCKED.items()))] + [os.environ[k] for k in ("GRID", "TRUNK4", "TRUNK4X")])
+            self.states = q4nstate.NanoStates(states[0], states[1], tag)
+        self._plan = (0, [])       # (position in hist, ids): the last translation, handed out from there on
         self._out = None
         self._next = None          # Nano token sampled and not fed yet
 
     def close(self):
         """Releases VRAM and RAM (the server switches back to Qwen4)."""
         import gc
+        if self.states and self.snaps:
+            self.states.save(self.snaps[-1], force=True)
+            self.states.flush()
         self.g.lib.nano_io_free()
         self.g = None
         self.snaps = []
@@ -115,9 +130,31 @@ class NanoEngine:
         import q4par
         return q4par.Serial(self)
 
+    def _undelivered(self, tokens):
+        """A tool call reaches the agent all at once when it is complete, and may be longer than one generation
+        (max_tokens): the agent then asks to continue from the part it took. The rest is already here: it is handed
+        out, or the model would write the whole call again from its start. Returns the next id, or None."""
+        base, ids = self._plan
+        k = len(tokens) - base
+        if not 0 < k < len(ids) or tokens[:base] != self.hist[:base] or tokens[base:] != ids[:k]:
+            return None
+        self.hist, self.pending = list(tokens), ids[k + 1:]
+        return ids[k]
+
+    def _advance(self, lg):
+        x = self._translate(lg)
+        self._plan = (len(self.hist), [x] + self.pending)
+        return x
+
     def prefill(self, tokens, smp, cancel=None):
+        x = self._undelivered(list(tokens))
+        if x is not None:
+            self.restored = 0
+            return x, 1
         text = self.qtok.decode(list(tokens))
         nano, effort, tools, gen_open = self.render(text)
+        nano = self._keep_split(nano)
+        nano = self._from_disk(nano)
         self.restored = 0
         n = 0
         for a, b in zip(self.nhist, nano):
@@ -142,6 +179,14 @@ class NanoEngine:
         print("nano: prompt di %d token Nano, %d già nello stato (snapshot %d), da leggere %d" % (
             len(nano), len(self.nhist), self.restored, len(new)), flush=True)
         if new:
+            if not self.nhist and self.states:
+                # the start every new chat shares (system prompt and tools) is saved on its own
+                end = self.S["[/MODEL_SETTINGS]"]
+                cut = new.index(end) + 1 if end in new else 0
+                if self.states.MIN_TOKENS <= cut < len(new) - 1:
+                    lg = self.g.feed(new[:cut])
+                    self.states.save((new[:cut], self.g.snapshot(), lg), prefix=True)
+                    new = new[cut:]
             lg = self.g.feed(new) if len(new) > 1 else self.g.step(new)
         elif best is not None and len(best[0]) == len(nano):
             lg = best[2]
@@ -151,11 +196,84 @@ class NanoEngine:
         self.nhist = list(nano)
         if not (best is not None and len(best[0]) == len(nano)):
             self.snaps = self.snaps[-(self.MAX_SNAPS - 1):] + [(list(nano), self.g.snapshot(), lg)]
+            if self.states:
+                self.states.save(self.snaps[-1])
         self.hist = list(tokens)
         self.pending = []
         self._out = Out(self, gen_open, tools)
         self._smp = smp
         return self._advance(lg), len(tokens) - self.restored
+
+    def _from_disk(self, nano):
+        """When a saved state covers clearly more of this prompt than what is in memory, brings it back as the only
+        snapshot. Returns the prompt (with the saved token splits where the bytes are the same)."""
+        if not self.states:
+            return nano
+        def match(ids):                    # tokens of the state ids usable for this prompt
+            return len(ids) if len(ids) <= len(nano) and nano[:len(ids)] == ids else 0
+        have = max([match(self.nhist)] + [match(s[0]) for s in self.snaps])
+        if self.snaps and not match(self.snaps[0][0]) and not match(self.snaps[-1][0]):
+            self.states.save(self.snaps[-1], force=True)       # another chat takes its place
+        for fn, ids in self.states.candidates(have + 256):
+            if len(ids) > len(nano) + 1000 or ids[:64] != nano[:64]:
+                continue
+            x = self._keep_split(nano, ids)
+            if x[:len(ids)] != ids:
+                continue
+            import nano_fast
+            if nano_fast.ram_free() < len(ids) * 11.5 / (1 << 20) + 2.5:      # GB
+                print("nano: stato su disco non caricato, poca RAM libera", flush=True)
+                return nano
+            t = time.time()
+            self.snaps = []
+            self.g.reset()
+            self.nhist = []
+            snap = self.states.load(fn)
+            if snap is None:
+                return nano
+            self.snaps = [snap]
+            print("nano: stato ripreso dal disco, %d token in %.1f s" % (len(ids), time.time() - t), flush=True)
+            return x
+        return nano
+
+    def _keep_split(self, nano, h=None):
+        """The model may write a text with other tokens than the tokenizer would (the same bytes split elsewhere), and
+        the engine would then read again everything after the first difference. Where the prompt has the same special
+        tokens and bytes as what the engine already holds, its tokens are kept: returns the prompt with that start."""
+        h, sp, by = self.nhist if h is None else h, self.tk.nspecial, self.tk.bytes_of
+        n = 0
+        for a, b in zip(h, nano):
+            if a != b:
+                break
+            n += 1
+        if n == len(h) or n == len(nano):
+            return nano
+        i, j, a, b = n, n, b"", b""              # a, b: bytes taken from h and from nano and not matched yet
+        while i < len(h) or a:
+            if not a and not b and h[i] < sp:
+                if j >= len(nano) or nano[j] != h[i]:
+                    return nano
+                i += 1; j += 1
+                continue
+            if not a:
+                if h[i] < sp:
+                    return nano
+                a = by[h[i]]; i += 1
+            if not b:
+                if j >= len(nano) or nano[j] < sp:
+                    return nano
+                b = by[nano[j]]; j += 1
+            m = min(len(a), len(b))
+            if a[:m] != b[:m]:
+                return nano
+            a, b = a[m:], b[m:]
+        if b:                                    # the engine stopped inside a token of the prompt
+            try:
+                rest = self.enc(b.decode("utf-8"))
+            except UnicodeDecodeError:
+                return nano
+            return list(h) + rest + nano[j:]
+        return list(h) + nano[j:]
 
     def step(self, tok, smp):
         self.hist.append(tok)
@@ -178,8 +296,9 @@ class NanoEngine:
             w[:] = [0, 0.0, 0.0, w[3], 0.0]
         return r
 
-    def _advance(self, lg):
+    def _translate(self, lg):
         """Samples Nano tokens until their translation gives at least one Qwen id; returns the first."""
+        call = []                          # the tokens of a tool call: the agent sees nothing until it is complete
         while True:
             x = self._sample(lg)
             self.n_tok += 1
@@ -190,6 +309,28 @@ class NanoEngine:
                 self._next = x
                 self.pending = ids[1:]
                 return ids[0]
+            if self.g.pos >= self.g.max_pos - NANO_ROOM:
+                # the agent counts the tokens it sees, and it sees none of a call before its end: stop here, or the
+                # engine would run past its caches in the middle of it
+                print("nano: contesto pieno (%d posizioni), generazione interrotta" % self.g.pos, flush=True)
+                self._next = self.tk.eos
+                ids = [self.qtok.im_end]
+                if self._out.call:
+                    self._out.call = None
+                    ids = self.qtok.encode("<tool_call>\n(interrupted: no room left in the context for these arguments; "
+                                           "write the file in smaller parts)") + ids
+                self.pending = ids[1:]
+                return ids[0]
+            if self._out.call:
+                call.append(x)
+                if len(call) % q4agent.REP_EVERY == 0 and q4agent._repeat_period(call):
+                    # a loop inside the arguments: end the turn with a broken call, which the agent asks to write again
+                    print("nano: ripetizione negli argomenti di uno strumento, chiamata interrotta", flush=True)
+                    self._out.call = None
+                    self._next = self.tk.eos
+                    ids = self.qtok.encode("<tool_call>\n(interrupted: the arguments were repeating)") + [self.qtok.im_end]
+                    self.pending = ids[1:]
+                    return ids[0]
             self.nhist.append(x)
             lg = self.g.step([x])
 
@@ -197,7 +338,7 @@ class NanoEngine:
         temp = self._smp[0] if self._smp else 1.0
         if temp <= 0:
             return G.argmax(lg)
-        return G.sample(lg, self.gen, temp=1.0)        # Mistral's recommended sampling for Nano (min-p 0.005)
+        return G.sample(lg, self.gen, temp=1.0, min_p=NANO_MIN_P)
 
     # ------------------------------------------------------------ Qwen text -> Nano ids
     def enc(self, s):

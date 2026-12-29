@@ -242,7 +242,7 @@ class Gen:
             full = torch.cat([prev, z], 0)                                    # [C-1+T, ch]
             w = self.g(a + f"{n}_conv1d.weight")                              # [ch, C]
             conv[n] = F.silu(F.conv1d(full.T[None], w[:, None, :], groups=w.shape[0])[0].T)
-            tails[n] = full[-(C - 1):]
+            tails[n] = full[-(C - 1):].clone()         # a view would keep the whole chunk in VRAM (up to 2 GB over the layers)
         q = F.normalize(conv["q"].reshape(T, H, K), dim=-1, eps=1e-6)
         k = F.normalize(conv["k"].reshape(T, H, N, K), dim=-1, eps=1e-6)
         v = conv["v"].reshape(T, H, N, V)

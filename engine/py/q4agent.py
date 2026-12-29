@@ -134,11 +134,36 @@ _COMMON_RULES = (
     "background command ends, so do not poll it in a loop or wait with sleep.\n"
     "- Before building a tool yourself (a port scanner, a downloader, a converter), check with Get-Command whether "
     "the program made for the job is already installed (for example nmap, git, ffmpeg, 7z, curl.exe) and use it.\n"
-    "- shell is not the only way: for complex work (parsing, data analysis, network protocols, cryptography, "
-    "scraping, automation, anything past a short command), write a Python script with write and run it with "
-    "shell (python script.py). Use the state-of-the-art library made for that task (for example httpx or "
-    "requests, BeautifulSoup or lxml, pandas, cryptography, paramiko, Pillow, openpyxl) rather than "
-    "reimplementing it; if it is missing, install it with pip in a .venv inside the workspace.\n"
+    "- Pick the language and tools the job is normally done with, not always Python. Python is for scripts: for "
+    "complex one-off work (parsing, data analysis, network protocols, cryptography, scraping, automation, anything "
+    "past a short command), write a script with write and run it with shell (python script.py), using the "
+    "state-of-the-art library for the task (for example httpx or requests, BeautifulSoup or lxml, pandas, "
+    "cryptography, paramiko, Pillow, openpyxl) rather than reimplementing it; if it is missing, install it with "
+    "pip in a .venv inside the workspace. A project in another language (a website, a web app, an extension, an "
+    "Android or .NET app) is built with that language's own toolchain, never generated or served from Python.\n"
+    "- Websites and web apps, unless the user asks otherwise or the project already uses another stack:\n"
+    "  - A single page or a small static site: hand-written index.html, CSS and JS files made with write; no "
+    "build step, no framework.\n"
+    "  - Anything larger (several views, components, state, a build): a Vite project. In PowerShell use npm.cmd "
+    "and npx.cmd: npm.cmd create vite@latest <name> -- --template <vanilla-ts|react-ts|vue-ts|svelte-ts>, then "
+    "npm.cmd install, and npm.cmd run dev with background=true (open the URL it prints); npm.cmd run build "
+    "before saying it is done. Prefer TypeScript and the platform (CSS, HTML elements) to extra libraries.\n"
+    "  - A server for the site (an API, a database) is a separate backend, in Node or Python as fits; the pages "
+    "stay plain HTML/CSS/JS or Vite, never HTML built from Python strings.\n"
+    "  - Mandatory before writing or changing HTML, CSS or browser JS: look up the current best practice with "
+    "Modern Web Guidance (Google Chrome's guides). Run npx.cmd -y modern-web-guidance@latest search \"<2-5 word "
+    "English query>\" --telemetry=false, one query per UI pattern or platform feature (e.g. \"light dismiss "
+    "dialog\", \"responsive data table\", \"dark mode theme\"), then npx.cmd -y modern-web-guidance@latest "
+    "retrieve \"<id>\" --telemetry=false for each guide that matches (a guide is long: one or two at a time, "
+    "and the broad one, html, css, forms, accessibility, performance or security, only when the task is mostly "
+    "about it). A long guide is saved to a file whose path the command prints: read it with read and more. "
+    "Follow the guides, including their fallbacks for features that are not Baseline widely available. Offline, read the guides directly in "
+    "~/.paddock/skills/modern-web-guidance/guides/<category>/<id>.md. Skip it only for backend, build "
+    "configuration or trivial copy changes.\n"
+    "  - Quality: semantic HTML, responsive from mobile up, accessible (labels, contrast, keyboard focus, "
+    "prefers-reduced-motion), colors and spacing as CSS custom properties with light and dark, real content "
+    "rather than lorem ipsum. Before saying a site is done, build it and load it (visit_page on the dev or "
+    "preview URL, or the built files) and fix what is broken.\n"
     "- The Windows tools (system_info, processes, windows_list, window_action, clipboard_*, registry_read, "
     "open_item, event_log, notify, now) call the Win32 API directly: prefer them to shell for those tasks.\n"
     "- Some tools ask the user for approval; if the user denies one, do not retry it.\n"
@@ -379,9 +404,10 @@ class Tools:
     def _read_lines(self, p):
         with open(p, "rb") as f:
             data = f.read()
-        if b"\0" in data[:8192]:
+        enc = _text_encoding(data)
+        if enc is None:
             raise ValueError("binary file")
-        return data.decode("utf-8", errors="replace").splitlines()
+        return data.decode(enc, errors="replace").lstrip("\ufeff").splitlines()
 
     def _chunk(self, p, start, count, raw):
         lines = self._read_lines(p)
@@ -449,8 +475,12 @@ class Tools:
 
     def t_edit(self, path, old, new):
         p = self.path(path)
-        with open(p, "r", encoding="utf-8", newline="") as f:
-            s = f.read()
+        with open(p, "rb") as f:
+            data = f.read()
+        enc = _text_encoding(data)
+        if enc is None:
+            raise ValueError("binary file")
+        s = data.decode(enc)                                  # a BOM stays in s, and goes back with it
         n = s.count(old)
         if n == 0 and "\r\n" in s and "\r\n" not in old:      # model wrote \n, file uses \r\n
             old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
@@ -460,7 +490,7 @@ class Tools:
                 n, p, _edit_hint(s, old, n))
         s = s.replace(old, new, 1)
         tmp = p + ".paddock-tmp"
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
+        with open(tmp, "w", encoding=enc, newline="") as f:
             f.write(s)
         os.replace(tmp, p)
         return "edited %s" % p
@@ -469,7 +499,7 @@ class Tools:
         t = max(1, min(int(timeout_sec), 3600))
         try:
             r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command],
+                                q4jobs.PS_UTF8 + command],
                                cwd=self.ws, capture_output=True, timeout=t)
         except subprocess.TimeoutExpired as ex:
             out = (ex.stdout or b"").decode("utf-8", "replace") + (ex.stderr or b"").decode("utf-8", "replace")
@@ -491,6 +521,17 @@ class Tools:
         body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
         return url + "\n\n" + body
 
+
+
+def _text_encoding(data):
+    """Encoding of a text file from its first bytes; None when it is binary. Windows PowerShell's `>` writes UTF-16."""
+    if data[:4] == b"\xff\xfe\0\0":
+        return None                                           # UTF-32
+    if data[:2] == b"\xff\xfe":
+        return "utf-16-le"
+    if data[:2] == b"\xfe\xff":
+        return "utf-16-be"
+    return None if b"\0" in data[:8192] else "utf-8"
 
 
 DENY_LIMIT = 3            # actions the user denied in a row before the harness tells the model to stop and ask
@@ -613,10 +654,15 @@ def sampling(thinking, args=None):
 
 # A 4-bit model can fall into a generation loop: the same block of text written again and again (a wordlist in a
 # file, a paragraph of reasoning). The end of the generation is checked for an exact repetition of a block of up
-# to REP_MAX_PERIOD tokens covering REP_SPAN tokens; the generation then stops instead of running to the limit.
+# to REP_MAX_PERIOD tokens: three copies of it, and at least REP_SPAN tokens (REP_SPAN_THINK while reasoning, where
+# nothing is legitimately repeated, unlike a table or a file). The generation then stops instead of running to the
+# limit. A loop in the reasoning is left as ds4-agent does: the model reads that it is looping, the reasoning is
+# closed and the same turn goes on.
 REP_SPAN = 640
-REP_MAX_PERIOD = 400
-REP_EVERY = 64                    # tokens between two checks
+REP_SPAN_THINK = 384
+REP_MAX_PERIOD = 2048
+REP_EVERY = 32                    # tokens between two checks
+LOOP_ESCAPE = "\n\nWait, I am looping: I keep repeating the same text. I must stop and take a different path."
 LOOP_RETRIES = 2                  # loops sent back to the model in one message before the work ends
 LOOP_NOTE = (
     "[paddock harness: your output started repeating the same text over and over (a generation loop) and was "
@@ -628,13 +674,15 @@ LOOP_HINT_TEXT = ("", "In one line, say what you are trying to establish; then m
                       "your answer.")
 
 
-def _repeat_period(gen):
-    """The length of the block repeated at the end of gen when it covers at least REP_SPAN tokens, else 0."""
+def _repeat_period(gen, min_span=REP_SPAN):
+    """The length of the block repeated at the end of gen (three copies, at least min_span tokens), else 0."""
     n = len(gen)
-    for p in range(1, REP_MAX_PERIOD + 1):
-        span = max(REP_SPAN, 3 * p)
-        if span > n:
-            break
+    if n < min_span:
+        return 0
+    for p in range(1, min(REP_MAX_PERIOD, n // 3) + 1):
+        if gen[-1] != gen[-1 - p]:
+            continue
+        span = max(min_span, 3 * p)
         if gen[n - span:n - p] == gen[n - span + p:]:
             return p
     return 0
@@ -1312,7 +1360,8 @@ class Agent:
                     gen.append(nxt)
                     route(dec.decode(tok.token_bytes(nxt)))
                     nxt = d.step(nxt, smp)
-                    if len(gen) >= REP_SPAN and len(gen) % REP_EVERY == 0 and _repeat_period(gen):
+                    if len(gen) % REP_EVERY == 0 and _repeat_period(
+                            gen, REP_SPAN_THINK if mode == "reasoning" else REP_SPAN):
                         finish = "loop"
                         break
                 if finish in ("length", "loop"):
@@ -1320,7 +1369,7 @@ class Agent:
                     # extends what the engine holds instead of reading the whole conversation again
                     done = c.tokens + gen
                     extra = d.hist[len(done):] if d.hist[:len(done)] == done else []
-                    nxt = d.pending[0] if d.pending else nxt     # sampled, not fed yet
+                    nxt = d.pending[0] if d.pending and extra else nxt     # sampled, not fed yet
                     if nxt in srv.stop_ids:
                         finish = "stop" if finish == "length" else finish
                     else:
@@ -1335,6 +1384,9 @@ class Agent:
                 if d is not None:
                     d.close()
         if finish in ("steered", "loop") and mode == "reasoning":
+            if finish == "loop":
+                gen = gen + self._enc(LOOP_ESCAPE)
+                push("reasoning", LOOP_ESCAPE)
             gen = gen + self._enc("\n</think>\n\n")      # close the reasoning cut short
         c.tokens = c.tokens + gen
         c.open = True
@@ -1863,16 +1915,23 @@ class Agent:
             buf, tool_text, finish = self._generate(c, emit, opts)
             final = buf["content"]
             more = 0
-            while finish == "length" and buf["mode"] in ("reasoning", "content", "tool") \
-                    and more < (TOOL_CONTINUE if buf["mode"] == "tool" else LENGTH_CONTINUE) \
-                    and not opts["cancel"].is_set() and len(c.tokens) < self.srv.args.ctx - 1024:
-                # the token limit of one generation cut the turn: go on instead of ending the work silently
-                more += 1
+            while not opts["cancel"].is_set() and len(c.tokens) < self.srv.args.ctx - 1024:
                 mode = buf["mode"]
-                if mode == "reasoning" and more == LENGTH_CONTINUE:
-                    c.tokens = c.tokens + self._enc("\n</think>\n\n")      # long enough: now act
+                if finish == "loop" and mode == "reasoning" and loops < LOOP_RETRIES:
+                    loops += 1                     # _generate closed the reasoning with LOOP_ESCAPE: go on from there
                     mode = "content"
-                    emit({"type": "notice", "text": "Ragionamento molto lungo: lo chiudo e il modello passa ai fatti."})
+                    emit({"type": "notice", "text": "Il modello ripeteva lo stesso ragionamento: l'ho interrotto e "
+                                                    "riprende per un'altra strada."})
+                elif finish == "length" and mode in ("reasoning", "content", "tool") \
+                        and more < (TOOL_CONTINUE if mode == "tool" else LENGTH_CONTINUE):
+                    # the token limit of one generation cut the turn: go on instead of ending the work silently
+                    more += 1
+                    if mode == "reasoning" and more == LENGTH_CONTINUE:
+                        c.tokens = c.tokens + self._enc("\n</think>\n\n")      # long enough: now act
+                        mode = "content"
+                        emit({"type": "notice", "text": "Ragionamento molto lungo: lo chiudo e il modello passa ai fatti."})
+                else:
+                    break
                 b2, tool_text, finish = self._generate(c, emit, opts, cont=mode, tool_prefix=tool_text)
                 buf = {"reasoning": buf["reasoning"] + b2["reasoning"], "content": buf["content"] + b2["content"],
                        "mode": b2["mode"]}

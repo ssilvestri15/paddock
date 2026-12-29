@@ -231,6 +231,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
 .opt:disabled { cursor: default; } .opt:disabled:hover { background: none; color: var(--text2); }
 #ctrls .grow { flex: 1; }
 #mic.on { background: var(--redbg); color: var(--red2); }
+#input.dictating { color: #a9a9b0; font-style: italic; }
 #stop { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: #000; flex: none; }
 #stop:hover { background: #fff; }
 #send { display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--red); color: #fff; flex: none; transition: background .12s; }
@@ -577,6 +578,8 @@ document.addEventListener("click", (e) => {
 function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
 const icon = (id, cls) => `<svg class="i${cls ? " " + cls : ""}"><use href="#i-${id}"/></svg>`;
 const fmt = (n) => Number(n || 0).toLocaleString("it-IT");
+// a context size; Nano's 129,024 are its 128k less the margin between the two tokenizers
+const ctxk = (n) => n === 129024 ? "128k" : n % 1024 ? kfmt(n) : n / 1024 + "k";
 const kfmt = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(".", ",") + "k" : String(n);
 function toast(text, ms) { const t = el("div", "toast"); t.textContent = text; $("toast").appendChild(t); setTimeout(() => t.remove(), ms || 2600); }
 let openMenu = null;
@@ -852,7 +855,7 @@ function setCtx(used, total) {
   c.querySelector("i").style.width = (100 * f).toFixed(1) + "%";
   c.className = f > .9 ? "full" : f > .7 ? "hi" : "";
   st.ctxUsed = used;
-  $("ctxtxt").textContent = `${kfmt(used)} / ${total % 1024 ? kfmt(total) : total / 1024 + "k"}`;
+  $("ctxtxt").textContent = `${kfmt(used)} / ${ctxk(total)}`;
   c.title = `Contesto usato: ${fmt(used)} token su ${fmt(total)} (${Math.round(100 * f)}%)`;
 }
 function showGoal(g) {
@@ -998,7 +1001,7 @@ function updateSend() {
   b.disabled = !has || !!recording;
   $("qbtn").hidden = !st.running; $("qbtn").disabled = !has || !!recording;
   $("input").placeholder = st.running ? "Correggi o aggiungi qualcosa mentre lavora" : st.session ? "Rispondi" : "Scrivi un messaggio, oppure / per i comandi";
-  $("foot").textContent = recording ? "Parla pure. Clicca di nuovo sul microfono per trascrivere."
+  $("foot").textContent = recording ? "Parla: il testo compare in grigio mentre parli e puoi correggerlo. Clicca il microfono per finire."
     : st.running ? "Invio guida la risposta in corso. Maiusc+Invio mette in coda. Ctrl+Invio va a capo."
     : st.session ? "" : "Tutto gira su questo PC.";
 }
@@ -1053,7 +1056,7 @@ $("enginebtn").onclick = (e) => {
   }
   {
     const ch = i.ctx_choices || [8192, 16384, 32768, 65536];
-    const s = sec('<div class="lab">Contesto</div><div class="seg">' + ch.map((n) => `<button data-n="${n}">${n / 1024}k</button>`).join("") + "</div>");
+    const s = sec('<div class="lab">Contesto</div><div class="seg">' + ch.map((n) => `<button data-n="${n}">${ctxk(n)}</button>`).join("") + "</div>");
     for (const b of s.querySelectorAll(".seg button")) {
       b.classList.toggle("on", +b.dataset.n === i.ctx);
       b.disabled = !!st.switching;
@@ -1149,7 +1152,7 @@ const VARIANTS = () => [
   { v: "uncensored", s: "Qwen4", l: "Qwen4 uncensored", icon: "#i-unlock",
     d: st.info && st.info.uncensored_available ? "Qwen4 senza i filtri del modello." : NO_OVERLAY },
   { v: "nano", s: "Nano", l: "Mistral 5 Nano", icon: "#i-chip",
-    d: st.info && st.info.nano_available ? "Altro modello (95B, esperti letti dal disco quando servono): contesto fino a 32768 token." : NO_NANO },
+    d: st.info && st.info.nano_available ? "Altro modello (95B, esperti letti dal disco quando servono): contesto fino a 128k token." : NO_NANO },
   { v: "nano_unc", s: "Nano unc.", l: "Mistral 5 Nano uncensored", icon: "#i-unlock",
     d: st.info && st.info.nano_unc_available ? "Nano con la direzione dei rifiuti tolta dai pesi (NemoChonk-Nano-95B-A7B-Uncensored)." : NO_NANO_UNC }];
 const variantAvailable = (v) => v === "normal" || !!(st.info || {})[v + "_available"];
@@ -1167,8 +1170,8 @@ async function switchVariant(v) {
   if ((i.variant || "normal") === v || st.switching) return;
   if (!variantAvailable(v)) { toast(v === "nano" ? NO_NANO : v === "nano_unc" ? NO_NANO_UNC : NO_OVERLAY, 7000); return; }
   if (!confirm(v === "uncensored" ? "Caricare Qwen4 uncensored? Il motore si ricarica (circa un minuto)."
-             : v === "nano" ? "Caricare Mistral 5 Nano? Il motore si ricarica (circa un minuto). Nano ha un contesto di 32768 token."
-             : v === "nano_unc" ? "Caricare Mistral 5 Nano uncensored? Il motore si ricarica (circa un minuto) e poi risponde senza i filtri del modello. Contesto di 32768 token."
+             : v === "nano" ? "Caricare Mistral 5 Nano? Il motore si ricarica (circa un minuto). Nano ha un contesto di 128k token."
+             : v === "nano_unc" ? "Caricare Mistral 5 Nano uncensored? Il motore si ricarica (circa un minuto) e poi risponde senza i filtri del modello. Contesto di 128k token."
                                 : "Caricare Qwen4? Il motore si ricarica (circa un minuto).")) return;
   closeMenu();
   st.switching = true; renderVariant();
@@ -1180,21 +1183,22 @@ async function switchVariant(v) {
 /* The context size is the engine's too: a change reloads it. Chats longer than the new size are compacted
    at their next message. */
 const CTX_INFO = { 8192: "Il più veloce, per domande brevi.", 16384: "Per chat di media lunghezza.",
-  32768: "Consigliato: chat lunghe e lavoro sui file.", 65536: "Per file molto grandi. Lascia meno spazio al modello sulla scheda video." };
+  32768: "Consigliato: chat lunghe e lavoro sui file.", 65536: "Per file molto grandi. Lascia meno spazio al modello sulla scheda video.",
+  129024: "Per lavori lunghi con Nano: la chat viene riassunta più tardi." };
 $("ctx").onclick = (e) => {
   const i = st.info || {}, ch = i.ctx_choices || [8192, 16384, 32768, 65536];
-  menu(e.currentTarget, "Contesto · vale per tutte le chat", ch.map((n) => ({ v: n, l: `${n / 1024}k token`, d: CTX_INFO[n] || "" })), i.ctx, (v) => switchCtx(+v));
+  menu(e.currentTarget, "Contesto · vale per tutte le chat", ch.map((n) => ({ v: n, l: `${ctxk(n)} token`, d: CTX_INFO[n] || "" })), i.ctx, (v) => switchCtx(+v));
 };
 async function switchCtx(n) {
   const i = st.info || {};
   if (i.ctx === n || st.switching) return;
   const used = st.session ? st.ctxUsed || 0 : 0;
-  if (!confirm(`Portare il contesto a ${n / 1024}k token? Il motore si ricarica (circa un minuto).` +
+  if (!confirm(`Portare il contesto a ${ctxk(n)} token? Il motore si ricarica (circa un minuto).` +
                (used > n * 0.8 ? `\n\nQuesta chat usa già ${fmt(used)} token: al prossimo messaggio verrà compattata.` : ""))) return;
   closeMenu();
   st.switching = true; renderVariant();
   toast("Ricarico il motore: le chat in corso finiscono prima", 4000);
-  try { const r = await post("/api/ctx", { ctx: n }); toast(`Contesto di ${r.ctx / 1024}k token pronto in ${String(r.seconds).replace(".", ",")} s`, 4000); }
+  try { const r = await post("/api/ctx", { ctx: n }); toast(`Contesto di ${ctxk(r.ctx)} token pronto in ${String(r.seconds).replace(".", ",")} s`, 4000); }
   catch (e) { toast("Cambio non riuscito: " + e.message, 6000); }
   st.switching = false; await loadInfo(); renderVariant();
   if (st.session) openSession(st.session.id);
@@ -1324,50 +1328,123 @@ function renderQueue() {
 async function unqueue(id) { try { st.queued = (await post("/api/unqueue", { session: st.session.id, id })).queued; } catch (e) { /* keep */ } renderQueue(); loadSessions(); }
 async function sendQueuedNow(m) { await unqueue(m.id); await sendText(m.text); }
 
-/* ---------- voice ---------- */
+/* ---------- voice: live dictation ----------
+   The microphone is read as 16 kHz PCM. While the user speaks, the phrase in progress (the audio since the last
+   pause) goes to Whisper about twice a second and its text shows in the input, light gray, as it is heard. A pause
+   fixes the phrase. The input stays editable: an edit made while dictating is kept, and dictation goes on after it. */
 let recording = null;
-const REC_HTML = '<span class="dot work"></span><span style="font-size:13px">In ascolto</span><div class="wave"></div><span class="tm">0:00</span>';
+const SR = 16000, VOICE_RMS = 0.012;
+const REC_HTML = '<span class="dot work"></span><span style="font-size:13px" class="lbl">In ascolto</span><div class="wave"></div><span class="tm">0:00</span>';
+const PCM_WORKLET = "registerProcessor('pcm',class extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}})";
+function wavOf(f32) {
+  const n = f32.length, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, f32[i])) * 0x7fff, true);
+  return new Blob([b], { type: "audio/wav" });
+}
+const joinText = (a, b) => !a ? b : !b ? a : a.replace(/\s*$/, "") + (/\n$/.test(a) ? "" : " ") + b.replace(/^\s+/, "");
 async function startRec() {
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
   catch (e) { toast("Microfono non disponibile: " + (e.message || e.name), 5000); return; }
   post("/api/voice/warm", {}).catch(() => {});
-  const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
-  const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
-  const chunks = []; rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-  const ctx = new AudioContext(), an = ctx.createAnalyser(); an.fftSize = 512; ctx.createMediaStreamSource(stream).connect(an);
+  const ctx = new AudioContext({ sampleRate: SR });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([PCM_WORKLET], { type: "text/javascript" })));
+  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, "pcm");
+  src.connect(node); node.connect(ctx.destination);
+  const t = $("input");
+  const r = recording = { stream, ctx, node, pcm: new Float32Array(SR * 60), len: 0, segStart: 0, covered: 0, sentEnd: 0,
+    lastVoice: -1, firstVoice: -1, peak: 0, busy: false, gen: 0, base: t.value, interim: "", stopping: false, t0: Date.now() };
+  node.port.onmessage = (e) => {
+    const c = e.data;
+    if (r.len + c.length > r.pcm.length) { const g = new Float32Array(r.pcm.length * 2); g.set(r.pcm.subarray(0, r.len)); r.pcm = g; }
+    r.pcm.set(c, r.len);
+    let e2 = 0; for (const x of c) e2 += x * x;
+    const rms = Math.sqrt(e2 / c.length);
+    r.len += c.length; r.peak = Math.max(r.peak, rms);
+    if (rms > VOICE_RMS) { if (r.firstVoice < r.segStart) r.firstVoice = r.len - c.length; r.lastVoice = r.len; }
+  };
   $("rec").innerHTML = REC_HTML;
   const wave = $("rec").querySelector(".wave"), tm = $("rec").querySelector(".tm");
-  const buf = new Uint8Array(an.fftSize), t0 = Date.now();
-  recording = { rec, stream, ctx, chunks, timer: setInterval(() => {
-    an.getByteTimeDomainData(buf);
-    let peak = 0; for (const x of buf) peak = Math.max(peak, Math.abs(x - 128));
-    const bar = el("i"); bar.style.height = Math.max(2, Math.min(22, peak / 2.2)) + "px"; wave.appendChild(bar);
+  r.timer = setInterval(() => {
+    const bar = el("i"); bar.style.height = Math.max(2, Math.min(22, r.peak * 160)) + "px"; wave.appendChild(bar); r.peak = 0;
     while (wave.children.length > 200) wave.firstChild.remove();
-    const s = Math.floor((Date.now() - t0) / 1000); tm.textContent = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
-  }, 80) };
-  rec.start(250);
-  $("mic").classList.add("on"); $("mic").title = "Termina e trascrivi";
-  $("rec").hidden = false; $("input").hidden = true; updateSend();
-}
-function stopRec() {
-  const r = recording; if (!r) return;
-  clearInterval(r.timer);
-  r.rec.onstop = async () => {
-    r.stream.getTracks().forEach((t) => t.stop()); r.ctx.close();
-    $("rec").innerHTML = '<span class="spin"></span><span style="font-size:13px">Trascrivo…</span>';
-    try {
-      const res = await fetch("/api/transcribe?lang=it", { method: "POST", body: new Blob(r.chunks, { type: r.rec.mimeType || "audio/webm" }) });
-      const j = await res.json();
-      if (!res.ok) throw new Error((j.error && j.error.message) || res.statusText);
-      if (j.text) { const t = $("input"); t.value = (t.value.trim() ? t.value.replace(/\s*$/, " ") : "") + j.text; }
-      else toast("Non ho sentito niente");
-    } catch (e) { toast("Trascrizione non riuscita: " + e.message, 6000); }
-    recording = null;
-    $("rec").hidden = true; $("input").hidden = false; autosize(); updateSend(); $("input").focus();
+    const s = Math.floor((Date.now() - r.t0) / 1000); tm.textContent = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }, 80);
+  r.tick = setInterval(() => liveStep(r), 150);
+  r.onEdit = () => {               /* the user's edit wins: keep the text as it is now, go on from the audio it covers */
+    if (r.setting) return;
+    r.base = t.value; r.interim = ""; r.segStart = Math.max(r.segStart, r.covered); r.sentEnd = r.segStart; r.gen++;
   };
-  r.rec.stop();
+  t.addEventListener("input", r.onEdit);
+  $("mic").classList.add("on"); $("mic").title = "Termina la dettatura (Ctrl Maiusc M)";
+  $("rec").hidden = false; t.classList.add("dictating"); t.focus(); updateSend();
+}
+function showDictation(r) {
+  const t = $("input"), at = t.selectionStart, end = t.selectionEnd, wasEnd = at === t.value.length;
+  r.setting = true;
+  t.value = joinText(r.base, r.interim);
+  r.setting = false;
+  if (document.activeElement === t) {
+    if (wasEnd) t.selectionStart = t.selectionEnd = t.value.length;
+    else { t.selectionStart = Math.min(at, t.value.length); t.selectionEnd = Math.min(end, t.value.length); }
+  }
+  autosize(); updateSend();
+}
+async function transcribe(r, from, to, final) {
+  r.busy = true; const gen = r.gen;
+  const lbl = $("rec").querySelector(".lbl");
+  const slow = r.covered ? 0 : setTimeout(() => { if (lbl && !r.stopping) lbl.textContent = "Carico Whisper…"; }, 2500);
+  if (to > r.sentEnd) r.sentEnd = to;
+  try {
+    const res = await fetch("/api/transcribe?lang=it&mode=" + (final ? "phrase" : "live"), { method: "POST", body: wavOf(r.pcm.subarray(from, to)) });
+    const j = await res.json();
+    if (!res.ok) throw new Error((j.error && j.error.message) || res.statusText);
+    if (gen === r.gen && from === r.segStart) {
+      let text = (j.text || "").trim();
+      if (!/[\p{L}\p{N}]{2}/u.test(text)) text = "";          /* Whisper's guesses on noise: ". a." */
+      r.covered = to;
+      if (final) { r.base = joinText(r.base, text); r.interim = ""; r.segStart = to; r.sentEnd = Math.max(r.sentEnd, to); }
+      else r.interim = text;
+      showDictation(r);
+    }
+  } catch (e) { if (!r.errShown) { r.errShown = true; toast("Trascrizione non riuscita: " + e.message, 6000); } }
+  clearTimeout(slow); if (lbl && !r.stopping) lbl.textContent = "In ascolto";
+  r.busy = false;
+}
+function liveStep(r) {
+  if (r.busy || r.stopping) return;
+  const seg = r.len - r.segStart, voiced = r.lastVoice > r.segStart;
+  if (!voiced) {                   /* only silence since the last phrase: drop it, keeping a little lead-in */
+    if (seg > SR * 1.5) { r.segStart = r.len - SR * 0.4; r.sentEnd = r.segStart; r.covered = Math.max(r.covered, r.segStart); }
+    return;
+  }
+  const pause = r.len - r.lastVoice;
+  if (pause > SR * 0.7 && r.lastVoice - r.segStart > SR * 0.3) {
+    transcribe(r, r.segStart, Math.min(r.len, r.lastVoice + SR * 0.3), true);     /* a pause: fix the phrase */
+  } else if (seg > SR * 25) {
+    transcribe(r, r.segStart, r.len, true);                                         /* Whisper hears up to 30 s */
+  } else if (r.len - r.sentEnd > SR * 0.45 && r.lastVoice - r.firstVoice > SR * 0.7) {
+    transcribe(r, r.segStart, r.len, false);                                        /* the phrase so far, in gray */
+  }
+}
+async function stopRec() {
+  const r = recording; if (!r || r.stopping) return;
+  r.stopping = true;
+  clearInterval(r.timer); clearInterval(r.tick);
+  r.node.port.onmessage = null; r.stream.getTracks().forEach((t) => t.stop()); r.ctx.close();
   $("mic").classList.remove("on"); $("mic").title = "Detta (Ctrl Maiusc M): trascrizione locale con Whisper";
+  const lbl = $("rec").querySelector(".lbl"); if (lbl) lbl.textContent = "Finisco di trascrivere…";
+  while (r.busy) await new Promise((ok) => setTimeout(ok, 50));
+  if (r.lastVoice > r.segStart) await transcribe(r, r.segStart, r.len, true);
+  else if (r.interim) { r.base = joinText(r.base, r.interim); r.interim = ""; showDictation(r); }
+  const t = $("input");
+  t.removeEventListener("input", r.onEdit); t.classList.remove("dictating");
+  recording = null;
+  $("rec").hidden = true; autosize(); updateSend(); t.focus(); t.selectionStart = t.selectionEnd = t.value.length;
 }
 $("mic").onclick = () => (recording ? stopRec() : startRec());
 
@@ -1546,7 +1623,7 @@ function renderPanel() {
   for (const b of [tokBox, skBox, jobBox, swBox]) b.hidden = false;
   /* context */
   const c = d.ctx, pct = c.total ? Math.round(100 * c.used / c.total) : 0;
-  const big = el("div", "rp-big", `<span>Utilizzo pari a ${pct}%</span><small>${kfmt(c.used)} / ${c.total % 1024 ? kfmt(c.total) : c.total / 1024 + "k"}</small>`);
+  const big = el("div", "rp-big", `<span>Utilizzo pari a ${pct}%</span><small>${kfmt(c.used)} / ${ctxk(c.total)}</small>`);
   ctxBox.appendChild(big);
   const bar = el("div", "rp-bar");
   for (const k of ["messages", "tools", "system", "skills"]) {

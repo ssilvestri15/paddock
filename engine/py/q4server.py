@@ -24,8 +24,9 @@ import jinja2  # noqa: E402
 VARIANTS = ("normal", "uncensored", "nano", "nano_unc")   # Qwen4 (the base only when --uncensored is missing), its
                                                          # uncensored overlay, Mistral 5 Nano (--nano) and Nano uncensored (--nano-edit)
 is_nano = lambda v: v.startswith("nano")
-NANO_CTX = 32256          # context while Nano is loaded: its caches hold 32768 positions (q4nano.py), and its
-                          # tokenizer can need a few more tokens than Qwen4's for the same conversation
+NANO_CTX = int(os.environ.get("NANO_POS", "131072")) * 63 // 64      # context while Nano is loaded: its caches hold
+                          # NANO_POS positions (q4nano.py), and its tokenizer can need a few more tokens than Qwen4's
+NANO_CHOICES = tuple(n for n in (32768, 65536) if n < NANO_CTX) + (NANO_CTX,)
 CTX_CHOICES = (8192, 16384, 32768, 65536)
 API_THINKING = ("auto", "on", "off")              # the API's reasoning: as the client asks, always, never
 API_EFFORTS = ("auto", "low", "high", "xhigh")    # effort of the API's reasoning: as the client asks, or this one
@@ -337,7 +338,7 @@ class Server:
         self.variant = args.variant if self._overlay_for(args.variant) else ("uncensored" if args.uncensored else "normal")
         self.qwen_ctx = args.ctx
         if is_nano(self.variant):
-            args.ctx = min(args.ctx, NANO_CTX)
+            args.ctx = NANO_CTX
         self.api_thinking, self.api_effort = args.api_thinking, args.api_effort
         self._set_override_env(self.variant)
         self.sched = q4sched.Scheduler()
@@ -386,7 +387,8 @@ class Server:
         if is_nano(self.variant):    # Mistral 5 Nano through the Qwen4-format adapter (q4nano.py)
             import q4nano
             return q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts,
-                                     edit=a.nano_edit if self.variant == "nano_unc" else None)
+                                     edit=a.nano_edit if self.variant == "nano_unc" else None,
+                                     states=(a.kv_cache.rstrip("/\\") + "_nano", int(a.kv_cache_gb * (1 << 30))))
         e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve, parallel=0 if a.mtp else a.parallel)
         if self.cache:            # states are valid only for the same weights and context size
             self.cache.tag = "st2|%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
@@ -426,7 +428,7 @@ class Server:
     def _reload(self, variant=None, ctx=None):
         variant, ctx = variant or self.variant, ctx or self.args.ctx
         if is_nano(variant) and not is_nano(self.variant):      # Qwen4's context is kept for the way back
-            self.qwen_ctx, ctx = self.args.ctx, min(ctx, NANO_CTX)
+            self.qwen_ctx, ctx = self.args.ctx, NANO_CTX
         elif not is_nano(variant) and is_nano(self.variant):
             ctx = self.qwen_ctx
         elif is_nano(variant):
@@ -737,7 +739,8 @@ def make_handler(srv):
                 return self._static("index.html", "text/html; charset=utf-8")
             if p == "/api/info":
                 return self._json(200, dict(srv.agent.info(), **{
-                    "model": srv.model_name, "ctx": srv.args.ctx, "ctx_choices": CTX_CHOICES, "mtp": srv.engine.mtp,
+                    "model": srv.model_name, "ctx": srv.args.ctx,
+                    "ctx_choices": NANO_CHOICES if is_nano(srv.variant) else CTX_CHOICES, "mtp": srv.engine.mtp,
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
                     "nano_available": bool(srv.args.nano),
@@ -824,9 +827,11 @@ def make_handler(srv):
                 audio = self.rfile.read(n)
                 if not srv.voice or not srv.voice.path:
                     return self._json(400, {"error": {"message": "trascrizione non disponibile: manca il modello Whisper"}})
-                lang = (urllib.parse.parse_qs(self.path.partition("?")[2]).get("lang") or ["it"])[0]
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                lang = (q.get("lang") or ["it"])[0]
+                mode = (q.get("mode") or [""])[0]              # live, phrase: the live dictation's short window
                 try:
-                    return self._json(200, srv.voice.transcribe(audio, lang))
+                    return self._json(200, srv.voice.transcribe(audio, lang, mode if mode in ("live", "phrase") else ""))
                 except Exception as ex:  # noqa: BLE001
                     return self._json(500, {"error": {"message": str(ex)}})
             try:
@@ -1075,8 +1080,9 @@ def make_handler(srv):
                     n = int(req.get("ctx", 0))
                 except (TypeError, ValueError):
                     n = 0
-                if n not in CTX_CHOICES:
-                    return self._json(400, {"error": {"message": "contesto non valido: scegli fra " + ", ".join(map(str, CTX_CHOICES))}})
+                choices = NANO_CHOICES if is_nano(srv.variant) else CTX_CHOICES
+                if n not in choices:
+                    return self._json(400, {"error": {"message": "contesto non valido: scegli fra " + ", ".join(map(str, choices))}})
                 try:
                     t0 = time.time()
                     srv.set_ctx(n)            # waits its turn in the scheduler queue
