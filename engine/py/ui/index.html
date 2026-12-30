@@ -620,6 +620,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { closeMen
 /* ---------- rendering of events ---------- */
 /* One view per conversation: "" is the main agent, the others are subagents (event.agent). */
 const views = {};
+let msgBox = $("msgs"), oldPage = false;      /* where messages are drawn; oldPage: an older page is being drawn */
 let live = null, liveView = null;
 function newView(box) { return { box, think: null, rtext: "", content: null, ctext: "", tools: {}, card: null }; }
 function resetViews() { paintText(); for (const k in views) delete views[k]; live = null; liveView = null; }
@@ -627,7 +628,7 @@ function resetViews() { paintText(); for (const k in views) delete views[k]; liv
    while the user is near it (stick, kept by the scroll handler), instead of a full repaint and a forced
    layout for every token. */
 const dirty = new Set();
-let stick = true, scrollQueued = false, scrollForce = false;
+let stick = true, scrollQueued = false, scrollForce = false, lastTop = 0, lastHeight = 0, userAt = -1e9;
 function paintView(v) {
   if (v.rDirty && v.think) { const r = v.think.querySelector(".rt"); r.textContent = v.rtext; r.scrollTop = r.scrollHeight; }
   if (v.cDirty && v.content) v.content.innerHTML = md(v.ctext);
@@ -641,24 +642,37 @@ function scrollDown(force) {
   requestAnimationFrame(() => {
     scrollQueued = false;
     paintText();
-    if (scrollForce || stick) { const s = $("scroll"); s.scrollTop = s.scrollHeight; stick = true; }
+    if (scrollForce || stick) toBottom();
     scrollForce = false;
   });
 }
-$("scroll").addEventListener("scroll", () => { const s = $("scroll"); stick = s.scrollHeight - s.scrollTop - s.clientHeight < 160; }, { passive: true });
+function toBottom() { const s = $("scroll"); s.scrollTop = s.scrollHeight; lastTop = s.scrollTop; lastHeight = s.scrollHeight; stick = true; }
+/* Only the user going up lets go of the bottom: messages off screen have an estimated height, so the page also
+   grows and shrinks by itself (a reasoning that closes), and that must not leave the view in the middle. */
+for (const k of ["wheel", "touchmove", "pointerdown"]) $("scroll").addEventListener(k, (e) => { userAt = performance.now(); if (e.deltaY < 0) stick = false; }, { passive: true });
+document.addEventListener("keydown", (e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) userAt = performance.now(); });
+$("scroll").addEventListener("scroll", () => {
+  const s = $("scroll"), dist = s.scrollHeight - s.scrollTop - s.clientHeight, up = s.scrollTop < lastTop - 1;
+  if (dist < 3) stick = true;
+  else if (up) { if (performance.now() - userAt < 2000 || s.scrollHeight === lastHeight) stick = false; }
+  else if (dist < 160 && s.scrollTop > lastTop + 1) stick = true;
+  lastTop = s.scrollTop; lastHeight = s.scrollHeight;
+  if (s.scrollTop < 800) loadOlder();
+}, { passive: true });
+new ResizeObserver(() => { if (stick) toBottom(); else if ($("scroll").scrollTop < 800) loadOlder(); }).observe($("msgs"));
 function viewOf(d) {
   const k = d.agent || "";
   if (!views[k]) {
     if (k) {
       const card = el("div", "subagent open", '<div class="shead"><span class="role">Subagente</span></div><div class="sbody"></div>');
       viewOf({}).box.appendChild(card); views[k] = newView(card.querySelector(".sbody")); views[k].card = card;
-    } else { const m = el("div", "msg asst"); $("msgs").appendChild(m); views[""] = newView(m); }
+    } else { const m = el("div", "msg asst"); msgBox.appendChild(m); views[""] = newView(m); }
   }
   return views[k];
 }
 function closeText(v) { paintView(v); dirty.delete(v); v.think = null; v.rtext = ""; v.content = null; v.ctext = ""; }
 function add(v, node) { if (live && live.parentElement === v.box) v.box.insertBefore(node, live); else v.box.appendChild(node); }
-function addTop(node) { resetViews(); $("msgs").appendChild(node); }
+function addTop(node) { resetViews(); msgBox.appendChild(node); }
 function setLive(v, text) {
   if (!text) { if (live) live.remove(); live = null; liveView = null; return; }
   if (!live || liveView !== v) { if (live) live.remove(); live = el("div", "live"); liveView = v; v.box.appendChild(live); }
@@ -735,7 +749,7 @@ function onEvent(d, replay) {
       m.appendChild(el("span", "steer", "Guida · inviata mentre rispondeva"));
       if (!replay && st.steering.length) { st.steering.shift(); renderQueue(); }
     }
-    m.appendChild(b); $("msgs").appendChild(m);
+    m.appendChild(b); msgBox.appendChild(m);
     scrollDown(!replay); return;
   }
   if (d.type === "compact") {
@@ -744,14 +758,14 @@ function onEvent(d, replay) {
     const btn = el("button", "", "mostra riassunto");
     btn.onclick = () => { sum.classList.toggle("show"); btn.textContent = sum.classList.contains("show") ? "nascondi riassunto" : "mostra riassunto"; };
     addTop(divider(`Conversazione compattata (${HOW_LABEL[d.how] || d.how}): ${fmt(d.before)} → ${fmt(d.after)} token`, btn));
-    $("msgs").appendChild(sum);
-    if (st.info) setCtx(d.after, st.info.ctx);
+    msgBox.appendChild(sum);
+    if (st.info && !oldPage) setCtx(d.after, st.info.ctx);
     scrollDown(false); return;
   }
-  if (d.type === "goal_round") { setLive(null, null); addTop(divider(`Obiettivo · giro ${d.round} di ${d.max}`)); if (st.goal) { st.goal.rounds = d.round - 1; showGoal(st.goal); } scrollDown(false); return; }
+  if (d.type === "goal_round") { setLive(null, null); addTop(divider(`Obiettivo · giro ${d.round} di ${d.max}`)); if (st.goal && !oldPage) { st.goal.rounds = d.round - 1; showGoal(st.goal); } scrollDown(false); return; }
   if (d.type === "goal") {
     const prev = st.goal && st.goal.status;
-    st.goal = d.goal; showGoal(d.goal);
+    st.goal = d.goal; if (!oldPage) showGoal(d.goal);
     if (d.goal.status !== prev && d.goal.status !== "active") {
       const n = el("div", "goalnote" + (d.goal.status === "achieved" ? " ok" : ""), icon(d.goal.status === "achieved" ? "check" : "flag") + "<span></span>");
       n.querySelector("span").textContent = d.goal.status === "achieved" ? "Obiettivo raggiunto, confermato da una verifica indipendente."
@@ -788,7 +802,7 @@ function onEvent(d, replay) {
     case "tool_pending": if (!replay) setLive(v, "Prepara una chiamata…"); break;
     case "tool_call": {
       closeText(v);
-      const c = toolCard(replay ? Object.assign({}, d, { needs_approval: false }) : d);
+      const c = toolCard(replay && !d.waiting ? Object.assign({}, d, { needs_approval: false }) : d);
       v.tools[d.id] = c; add(v, c);
       if (!replay && d.name === "goal_done") setLive(v, "Un verificatore indipendente controlla il lavoro…");
       else if (!replay) setLive(v, null);
@@ -836,7 +850,7 @@ function onEvent(d, replay) {
       if (d.finish === "cancelled") parts.push("fermato"); else if (d.finish === "length") parts.push("limite di lunghezza");
       for (const o of v.box.querySelectorAll(":scope > .stats.last")) o.classList.remove("last");
       add(v, el("div", "stats last", esc(parts.join(" · "))));
-      if (!d.agent) setCtx(d.ctx_used, d.ctx);
+      if (!d.agent && !oldPage) setCtx(d.ctx_used, d.ctx);
       // cut by the token limit: the continuation goes on in the same block (an open ``` must stay open)
       if (d.finish !== "length") closeText(v); else paintView(v);
       break;
@@ -1214,30 +1228,72 @@ async function shutdown() {
 /* ---------- conversation ---------- */
 function setRunning(on) { st.running = on; applyHeader(); renderQueue(); if (st.goal) showGoal(st.goal); }
 function closeStream() { if (st.es) { st.es.close(); st.es = null; } }
-function clearView() { closeStream(); $("msgs").innerHTML = ""; resetViews(); st.goal = null; showGoal(null); st.queued = []; st.steering = []; renderQueue(); }
+function clearView() { closeStream(); older = null; stick = true; $("msgs").innerHTML = ""; resetViews(); st.goal = null; showGoal(null); st.queued = []; st.steering = []; renderQueue(); }
 function newChat() { clearView(); st.session = null; setRunning(false); setCtx(0, 0); loadSessions(); $("input").focus(); $("app").classList.remove("mobile"); refreshPanel(true); }
 let opening = 0;
+const PAGE = 120;                       /* events in a page of a chat: the last one first, the older ones going up */
+let older = null;                       /* {id, start}: what comes before the first event drawn */
+let olderBusy = false;
+async function loadOlder() {
+  const o = older;
+  if (!o || olderBusy) return;
+  olderBusy = true;
+  let s = null;
+  try { s = await (await fetch(`/api/sessions/${o.id}?limit=${PAGE}&before=${o.start}`)).json(); } catch (e) { /* again at the next scroll */ }
+  olderBusy = false;
+  if (older !== o || !s || s.error || !(s.start < o.start)) return;
+  /* drawn apart, with views of its own, then put above what is there */
+  paintText();
+  const keep = Object.assign({}, views), l = live, lv = liveView, g = st.goal, box = el("div");
+  for (const k in views) delete views[k];
+  live = liveView = null; msgBox = box; oldPage = true;
+  try { for (const it of s.items) onEvent(it, true); paintText(); }
+  finally {
+    for (const k in views) delete views[k];
+    Object.assign(views, keep); live = l; liveView = lv; st.goal = g; msgBox = $("msgs"); oldPage = false;
+  }
+  const m = $("msgs"), sc = $("scroll"), first = m.firstElementChild;
+  /* the same answer goes on in the page below: one closing line of numbers is enough */
+  if (first && first.classList.contains("asst")) for (const x of box.querySelectorAll(":scope > .asst:last-child > .stats.last")) x.classList.remove("last");
+  const y = first ? first.getBoundingClientRect().top : 0;
+  m.prepend(...box.childNodes);
+  if (stick) toBottom();
+  else if (first) { sc.scrollTop += first.getBoundingClientRect().top - y; lastTop = sc.scrollTop; }
+  older = s.start > 0 ? { id: o.id, start: s.start } : null;
+  if (older && sc.scrollTop < 800) requestAnimationFrame(loadOlder);
+}
 async function openSession(id) {
   const my = ++opening;
   let s;
-  try { s = await (await fetch("/api/sessions/" + id)).json(); } catch (e) { return; }
+  try { s = await (await fetch("/api/sessions/" + id + "?limit=" + PAGE)).json(); } catch (e) { return; }
   if (my !== opening || s.error) return;
   clearView();
   st.session = { id: s.id, mode: s.mode, effort: s.effort, workspace: s.workspace, title: s.title, approval: s.approval, env: s.env, folders: s.folders };
   if (s.env && s.env !== st.env) { st.env = s.env; localStorage.setItem("paddock-env", s.env); renderEnvRow(); }
+  const paged = s.start !== undefined, busy = s.state && s.state !== "idle";
+  if (paged && busy) {                  /* a call still waiting for the user's yes keeps its buttons */
+    const over = new Set(s.items.filter((x) => x.type === "tool_result").map((x) => x.id));
+    for (const x of s.items) if (x.type === "tool_call" && x.needs_approval && !over.has(x.id)) x.waiting = true;
+  }
   for (const it of s.items) onEvent(it, true);
+  older = paged && s.start > 0 ? { id: s.id, start: s.start } : null;
   st.goal = s.goal || null; showGoal(st.goal);
   if (st.goal && st.goal.status === "active") $("goal").classList.add("show");
   st.queued = s.queued || [];
   setCtx(s.n_tokens, st.info ? st.info.ctx : 0);
   setRunning(s.state && s.state !== "idle");
-  if (st.running) follow(s.id);
+  if (st.running) {
+    follow(s.id, paged ? s.events || 0 : 0);
+    const e = s.last_event;             /* what it is doing now */
+    if (e && ["queued", "prefill", "prefill_done", "tool_pending", "compacting"].includes(e.type)) onEvent(e, false);
+    else if (e && e.type === "reasoning") { const v = views[e.agent || ""]; if (v && v.think) v.think.open = true; }
+  }
   loadSessions(); scrollDown(true); refreshPanel(true);
   $("app").classList.remove("mobile");
 }
-function follow(id) {
+function follow(id, from = 0) {
   closeStream();
-  const es = new EventSource("/api/events?session=" + encodeURIComponent(id) + "&from=0");
+  const es = new EventSource("/api/events?session=" + encodeURIComponent(id) + "&from=" + from);
   st.es = es; setRunning(true);
   es.onmessage = (m) => {
     if (st.es !== es) return;

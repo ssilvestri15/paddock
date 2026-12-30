@@ -44,6 +44,7 @@ _BLOCKED0 = {k: set(v) for k, v in R.BLOCKED.items()}    # the default block, pu
 
 class NanoEngine:
     MAX_SNAPS = 3
+    always_thinks = True        # it reasons even in a turn opened with empty reasoning (its effort is in the head)
 
     def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None):
         self.qtok = qtok

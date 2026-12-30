@@ -550,8 +550,29 @@ CHECK_NOTE = (
     "[paddock harness: checkpoint after %d tool steps. Before any other call, write in two or three lines what "
     "the last %d steps established that is new and useful for the user's goal. If they established nothing new, "
     "you are going in circles: stop calling tools and report what you tried, what you found and what you "
-    "propose.]"
+    "propose. Answer this checkpoint once, now: it does not apply to the calls after it.]"
 )
+# Going in circles without repeating a call: new probe programs, the same files read again, nothing corrected. The
+# signs are counted together, because each one alone is normal work: steps since a file that is not brand new was
+# changed (a probe written now and touched up is not a correction), and reads of a part of a file already read and
+# not changed since. A long search for information or the writing of new files does not read the same things again.
+STUCK_STEPS, STUCK_REREADS = 30, 8
+STUCK_NEW = 25            # steps after which a file written in this work counts as part of it, not as a new probe
+STUCK_NOTE = (
+    "[paddock harness: in the last %d tool steps no existing file of the work was corrected, and %d times you read "
+    "again something that had not changed%s. You are probably going in circles. Answer this once, before any other "
+    "call, in a few lines:\n"
+    "1. what these steps ruled out, each with its proof;\n"
+    "2. which results do not match what you expected (both values), also those you believe already explained: did "
+    "you check the explanation?\n"
+    "3. what you take for granted without having checked it. Passing tests prove only the cases they contain: name "
+    "what they do not cover, and look for what is MISSING, not only for what is wrong.\n"
+    "Then take the most suspicious point of 2 or 3 and check it directly with one small test, or work on a part of "
+    "the goal you have not tried yet: its result may show the cause. Do not read the same files again and do not "
+    "write another probe for the same question.%s]"
+)
+STUCK_AGAIN = (" This is reminder number %d: the path followed after the previous one did not work either, so choose "
+               "one you have not tried.")
 LAST_STEP_NOTE = (
     "[paddock harness: that was the last tool step allowed for this message (%d). Do not call tools any more. "
     "Write your report now, in the user's language: what you did, what you found (with exact names, paths and "
@@ -596,6 +617,8 @@ COMPACT_PROMPT = (
     "key findings and numbers;\n"
     "- files already downloaded or generated (exact paths), so they are not fetched or made again;\n"
     "- what was tried and ruled out (dead ends), each with the reason, so it is not tried again;\n"
+    "- results that did not match what was expected, with both values, also when you think you know why but have "
+    "not checked it;\n"
     "- decisions taken and why; errors met and how they were solved;\n"
     "- the current state and the next steps still pending.\n"
     "Do not invent facts. Do not continue the task and do not call tools. Write in the user's language. "
@@ -607,6 +630,12 @@ SUMMARY_MESSAGE = (
     "the summary says was already done, downloaded or ruled out.]\n\n"
     "<summary>\n{summary}\n</summary>{current}"
 )
+CURRENT_REQUEST = "The request being worked on now (continue it):\n"
+# A model that reasons before the summary (Nano) gets tokens of its own for that. When they run out the reasoning is
+# closed with this line and the summary is started with a heading: without it, the reasoning cut halfway was kept
+# as the summary.
+SUMMARY_NOW = "\n\nEnough reasoning: now I write only the summary, complete, with its sections.\n</think>\n\n"
+SUMMARY_START = "##"
 GOAL_START = (
     "[Goal set by the user with /goal]\n{goal}\n\n"
     "Work on your own until this goal is really achieved: plan, act with the tools, and check the results "
@@ -700,6 +729,10 @@ DUP_NOTE = ("[paddock harness: you already made this call, or an almost identica
             "you already found, or try something really different.]")
 
 
+def _new_course():
+    return {"step": 0, "since": 0, "born": {}, "seen": {}, "rereads": {}, "told": 0}
+
+
 def _call_sig(name, args):
     """A normalized text of a call, to compare attempts: the working-directory prefix and spacing removed."""
     if isinstance(args, dict):
@@ -774,12 +807,61 @@ class Session:
         return s
 
 
+def _clean_summary(text):
+    """The summary without the reasoning a model may write before it (Nano thinks even when asked not to)."""
+    body = text.rpartition("</think>")[2].strip()
+    if len(body) < 40:                       # nothing useful after the reasoning: better the whole text than none
+        body = re.sub(r"</?think>", "", text).strip()
+    return body
+
+
+def _request_text(turn):
+    """The request in a user turn. The message a compaction left is not a request: it gives back the one it carries
+    (else every further compaction would hand on the old summary as the request being worked on)."""
+    text = turn[5:].split("<|im_end|>")[0].strip()
+    if not text.startswith(SUMMARY_MESSAGE[:40]):
+        return text
+    after = text.rpartition("</summary>")[2]
+    return after.partition(CURRENT_REQUEST)[2].strip()
+
+
+ITEM_TYPES = ("user", "reasoning", "content", "tool_call", "tool_result", "stats", "error", "notice",
+              "agent_start", "agent_end", "board", "compact", "goal", "goal_round")
+
+
+def _page_start(items, end, limit):
+    """Where the page of about limit items ending at end begins: never between a tool call and its result, inside
+    a subagent, or inside a text that goes on after a length cut, so that a client can draw the page alone."""
+    want = max(0, end - limit)
+    best, calls, agents = 0, set(), set()
+    for i in range(want + 1):
+        d = items[i] if i < len(items) else {}
+        t = d.get("type")
+        if t == "user" and not d.get("steer"):       # a new turn: what a stopped one left open stays there
+            calls.clear()
+            agents.clear()
+        cut = i > 0 and items[i - 1].get("type") == "stats" and items[i - 1].get("finish") == "length"
+        if not calls and not agents and (not cut or t == "user") and t not in ("tool_result", "stats"):
+            best = i
+        if t == "tool_call":
+            calls.add(d.get("id"))
+        elif t == "tool_result":
+            calls.discard(d.get("id"))
+        elif t == "agent_start":
+            agents.add(d.get("agent"))
+        elif t == "agent_end":
+            agents.discard(d.get("agent"))
+    return best
+
+
 class Run:
     """One user message being worked on, in its own thread. Its events are kept so that any number of
     clients can follow it, and a client that switches away and back can replay it."""
-    def __init__(self, sid):
+    def __init__(self, sid, keep=ITEM_TYPES):
         self.sid = sid
         self.events = []
+        self.keep = keep              # the event types that stay in the chat
+        self.items = []               # those events, with the pieces of a text joined: what the session saves
         self.cv = threading.Condition()
         self.done = False
         self.cancel = threading.Event()
@@ -800,7 +882,18 @@ class Run:
             elif t == "tool_call":
                 self.state = "approval" if d.get("needs_approval") else "tool"
             self.events.append(d)
+            if t in self.keep:
+                last = self.items[-1] if self.items else None
+                if t in ("reasoning", "content") and last and last["type"] == t and last.get("agent") == d.get("agent"):
+                    self.items[-1] = dict(last, text=last["text"] + d["text"])
+                else:
+                    self.items.append(dict(d))
             self.cv.notify_all()
+
+    def snapshot(self):
+        """(items so far, how many events they cover, the last event)"""
+        with self.cv:
+            return list(self.items), len(self.events), self.events[-1] if self.events else None
 
     def finish(self):
         with self.cv:
@@ -998,14 +1091,25 @@ class Agent:
         self.sessions[sid] = s
         return s
 
-    def session_json(self, s):
+    def session_json(self, s, limit=0, before=None):
         """The session for a client. While a run is active, only the items from before it: the client replays the
-        run's own events from /api/events, and the run adds its items to the session only when it ends."""
+        run's own events from /api/events, and the run adds its items to the session only when it ends.
+        With limit, only the last page of about that many items (or the page that ends at index before), the run's
+        items so far included: the client then follows the run from event number "events"."""
         d = s.to_json()
         d["n_tokens"] = len(d.pop("tokens"))
         r = self.runs.get(s.id)
-        if r and not r.done:
+        if r and r.done:
+            r = None
+        if r:
             d["items"] = d["items"][:r.base]
+        if limit > 0:
+            if r:
+                mine, d["events"], d["last_event"] = r.snapshot()
+                d["items"] = d["items"] + mine
+            end = len(d["items"]) if before is None else max(0, min(before, len(d["items"])))
+            start = _page_start(d["items"], end, limit)
+            d["items"], d["start"] = d["items"][start:end], start
         d.update(self.state_of(s.id))
         d["queued"] = self.pending_of(s.id)
         return d
@@ -1046,7 +1150,7 @@ class Agent:
         if not s:
             return None
         r = self.runs.get(sid)
-        events = list(s.items) + (list(r.events) if r and not r.done else [])
+        events = list(s.items) + (r.snapshot()[0] if r and not r.done else [])
         ctx = self.srv.args.ctx
         used = len(self.roots[sid].tokens) if sid in self.roots else len(s.tokens)
         tok = {"prompt": 0, "gen": 0, "restored": 0, "turns": 0, "gen_s": 0.0, "last_tps": 0.0}
@@ -1460,24 +1564,47 @@ class Agent:
             return False
         budget = max(256, min(4096, ctx // 8))
         req = self._user_turn(COMPACT_PROMPT.format(extra=("\n\nAlso: " + extra) if extra else ""))
-        opener = self._enc("<|im_start|>assistant\n<think></think>")
+        thinks = getattr(self.srv.engine, "always_thinks", False) and c.effort != "off"
+        opener = self._enc("<|im_start|>assistant\n<think>" + ("" if thinks else "</think>"))
+        close = self._enc(SUMMARY_NOW + SUMMARY_START) if thinks else []
+        think = budget // 2 + len(close) if thinks else 0      # reserved on top of the summary's own tokens
         text = self.srv.tok.decode(base[head_n:])
         free = ctx - len(base) - len(req) - len(opener) - 64
-        if budget > free >= 1536:
+        if budget + think > free >= 1536:
             # a shorter summary that extends what the engine holds (only the request is read) beats a full one
             # that has to read the whole conversation again as text (minutes on this machine)
-            budget = free
-        if len(base) + len(req) + len(opener) + budget + 64 <= ctx:
+            think = min(think, free // 3)
+            budget = free - think
+        if len(base) + len(req) + len(opener) + budget + think + 64 <= ctx:
             src = base + req + opener
         else:                       # too full even for the request: summarize a text with its middle cut out
-            room = max(2000, (ctx - head_n - len(req) - len(opener) - budget - 256) * 3)
-            cut = text if len(text) <= room else \
-                text[:room // 3] + "\n\n[... middle of the conversation cut ...]\n\n" + text[-(room - room // 3):]
-            src = base[:head_n] + self._user_turn("Conversation so far:\n\n" + cut) + req + opener
+            room = max(2000, (ctx - head_n - len(req) - len(opener) - budget - think - 256) * 3)
+            while True:
+                cut = text if len(text) <= room else \
+                    text[:room // 3] + "\n\n[... middle of the conversation cut ...]\n\n" + text[-(room - room // 3):]
+                src = base[:head_n] + self._user_turn("Conversation so far:\n\n" + cut) + req + opener
+                if len(src) + budget + think + 64 <= ctx or room <= 2000:
+                    break
+                room = max(2000, min(room, len(text)) * 4 // 5)    # numbers and hex take more than a token every 3 characters
         tmp = Conv(c.kind, "off", c.workspace, [], tokens=src)
         emit({"type": "compacting", "how": how, "tokens": before})
-        buf, _, finish = self._generate(tmp, emit, opts, max_new=budget, prio=prio, quiet=True)
-        summary = buf["content"].strip()
+        if thinks:
+            buf, _, finish = self._generate(tmp, emit, opts, max_new=max(64, think - len(close)), prio=prio, quiet=True,
+                                            cont="reasoning")
+            summary = buf["content"]
+            if finish != "cancelled" and (buf["mode"] == "reasoning" or (finish == "length" and buf["mode"] == "content")):
+                if buf["mode"] == "reasoning":
+                    # a loop in the reasoning was already closed by _generate
+                    tmp.tokens = tmp.tokens + (self._enc(SUMMARY_START) if finish == "loop" else close)
+                    summary = SUMMARY_START
+                b2, _, finish = self._generate(tmp, emit, opts, max_new=budget, prio=prio, quiet=True, cont="content")
+                summary += b2["content"]
+            summary = _clean_summary(summary)
+            if len(summary) < 40:                # last resort: a full context must be freed anyway
+                summary = _clean_summary(buf["reasoning"])
+        else:
+            buf, _, finish = self._generate(tmp, emit, opts, max_new=budget, prio=prio, quiet=True)
+            summary = _clean_summary(buf["content"])
         if finish == "cancelled" or len(summary) < 40:
             if how != "idle":
                 emit({"type": "notice", "text": "Compattazione non riuscita: la conversazione resta com'era."})
@@ -1501,17 +1628,17 @@ class Agent:
         current = ""
         if reopen and start is None:            # the request being worked on did not fit in the tail
             last_user = next((x for x in reversed(segs) if x.startswith("user\n")), "")
-            req_text = last_user[5:].split("<|im_end|>")[0].strip()
+            req_text = _request_text(last_user)
             if req_text:
-                current = "\n\nThe request being worked on now (continue it):\n" + _clip(req_text, 4000)
+                current = "\n\n" + CURRENT_REQUEST + _clip(req_text, 4000)
         new = base[:head_n] + self._user_turn(SUMMARY_MESSAGE.format(summary=summary, current=current))
         if tail_text and len(new) + len(self._enc(tail_text)) < before:
             new += self._enc(tail_text)
         elif tail_text and reopen and not current:      # no room for the tail: keep the request being worked on
             last_user = next((x for x in reversed(segs) if x.startswith("user\n")), "")
-            req_text = last_user[5:].split("<|im_end|>")[0].strip()
+            req_text = _request_text(last_user)
             if req_text:
-                current = "\n\nThe request being worked on now (continue it):\n" + _clip(req_text, 4000)
+                current = "\n\n" + CURRENT_REQUEST + _clip(req_text, 4000)
                 new = base[:head_n] + self._user_turn(SUMMARY_MESSAGE.format(summary=summary, current=current))
         if len(new) >= before:
             if how == "manual":
@@ -1738,6 +1865,8 @@ class Agent:
             emit({"type": "notice", "text": "Azione già fatta prima in questo lavoro: avvisato il modello."})
         if allowed and not opts["cancel"].is_set():
             self._ledger_add(c, name, args, good)
+            if ok:
+                self._watch_course(c, name, args)
         return out, good and not dup
 
     def _calls_parallel(self, s, c, calls, idx, results, oks, emit, opts):
@@ -1769,7 +1898,8 @@ class Agent:
     def _run_calls(self, s, c, calls, emit, opts, after=None):
         """Runs the tool calls of the assistant turn that c.tokens ends with, closes that turn and opens the
         next one after the tool results. The engine is free while tools run and approvals wait.
-        after(oks) may return a note from the harness, appended to the last result."""
+        after(oks) may return a note from the harness: it goes in a system turn of its own after the results. Inside a
+        result the model rightly distrusts it (Nano took it for an instruction injected in a file) and ignores it."""
         results, oks = [None] * len(calls), [None] * len(calls)
         i = 0
         while i < len(calls):
@@ -1783,8 +1913,6 @@ class Agent:
             results[i], oks[i] = self._call(s, c, calls[i][0], calls[i][1], emit, opts)
             i += 1
         note = after(oks) if after else ""
-        if note and results:
-            results[-1] = results[-1] + "\n\n" + note
         if results and c is self.roots.get(s.id):            # background commands that ended meanwhile
             with self.lock:
                 jn = self.job_notes.pop(s.id, [])
@@ -1794,6 +1922,8 @@ class Agent:
         c.tokens = c.tokens + self._close_assistant()
         for r in results:
             c.tokens = c.tokens + self._tool_turn(r)
+        if note and results:
+            c.tokens = c.tokens + self._enc("<|im_start|>system\n" + _neutralize(note) + "<|im_end|>\n")
         c.tokens = c.tokens + self._assistant_open(c)
         c.open = True
 
@@ -1879,6 +2009,42 @@ class Agent:
             if e["sig"] == sig:
                 return ("call #%d" % e["n"], "it worked" if e["ok"] else "it failed")
         return None
+
+    def _watch_course(self, c, name, args):
+        """Keeps count of the corrections and of the repeated reads, for _stuck_note."""
+        if name not in CHANGE_TOOLS and name != "read" or not isinstance(args, dict) or not args.get("path"):
+            return
+        w = c.__dict__.setdefault("course", _new_course())
+        try:
+            path = os.path.normcase(str(Tools(c.workspace).path(args["path"])))
+        except (OSError, ValueError):
+            return
+        if name in CHANGE_TOOLS:
+            if w["step"] - w["born"].setdefault(path, w["step"] if name == "write" else -STUCK_NEW) >= STUCK_NEW:
+                w.update(since=w["step"], rereads={}, told=0)
+            return
+        try:
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
+        key = (path, str(args.get("start_line") or 1))
+        if w["seen"].get(key) == stamp:
+            w["rereads"][path] = w["rereads"].get(path, 0) + 1
+        w["seen"][key] = stamp
+
+    def _stuck_note(self, c, emit):
+        """The note for a model that goes in circles, or ""."""
+        w = c.__dict__.setdefault("course", _new_course())
+        steps, reads = w["step"] - w["since"], sum(w["rereads"].values())
+        if steps < STUCK_STEPS * (w["told"] + 1) or reads < STUCK_REREADS * (w["told"] + 1):
+            return ""
+        w["told"] += 1
+        top = sorted(w["rereads"].items(), key=lambda x: -x[1])[:3]
+        names = " (%s)" % ", ".join("%s: %d" % (re.sub(r"[^\w.-]", "_", os.path.basename(p))[:40], n) for p, n in top)
+        emit({"type": "notice", "text": "%d passi senza correzioni, con le stesse letture ripetute: chiesto al modello "
+                                        "di fare il punto e cambiare strada." % steps})
+        return STUCK_NOTE % (steps, reads, names, STUCK_AGAIN % w["told"] if w["told"] > 1 else "")
 
     def _ledger_text(self, c):
         log = (getattr(c, "ledger", None) or [])[-LEDGER_IN_SUMMARY:]
@@ -1980,6 +2146,8 @@ class Agent:
         """A note from the harness appended to the tool results, or "": the last step, the user denying several
         actions in a row, a run of failures, or a checkpoint."""
         state["recent"] = (state["recent"] + list(oks))[-FAIL_WINDOW:]
+        if c is not None:
+            c.__dict__.setdefault("course", _new_course())["step"] += 1
         if step + 1 == max_steps:
             return LAST_STEP_NOTE % max_steps
         if c is not None and getattr(c, "denied_row", 0) >= DENY_LIMIT:
@@ -1993,6 +2161,9 @@ class Agent:
             emit({"type": "notice", "text": "%d chiamate fallite sulle ultime %d: chiesto al modello di cambiare "
                                             "strada." % (n, k)})
             return FAIL_NOTE % (n, k)
+        stuck = self._stuck_note(c, emit) if c is not None else ""
+        if stuck:                      # it asks more than the checkpoint: never both together
+            return stuck
         if (step + 1) % CHECK_EVERY == 0:
             return CHECK_NOTE % (step + 1, CHECK_EVERY)
         return ""
@@ -2056,17 +2227,7 @@ class Agent:
     def _run(self, s, r, message, auto_approve, temperature, max_tokens, auto=None):
         """auto: a turn the harness started (a background command ended), shown as this notice instead of the
         user's bubble; message is then the note the model gets."""
-        items = []
-
-        def ev(d):
-            if d["type"] in ("reasoning", "content") and items and items[-1]["type"] == d["type"] \
-                    and items[-1].get("agent") == d.get("agent"):
-                items[-1] = dict(items[-1], text=items[-1]["text"] + d["text"])
-            elif d["type"] in ("user", "reasoning", "content", "tool_call", "tool_result", "stats", "error", "notice",
-                               "agent_start", "agent_end", "board", "compact", "goal", "goal_round"):
-                items.append(dict(d))
-            r.emit(d)
-
+        ev = r.emit
         if auto_approve is not None:          # old clients: a yes/no per message
             s.approval = "auto" if auto_approve else s.approval
         opts = {"temperature": temperature, "max_tokens": max_tokens, "cancel": r.cancel,
@@ -2091,7 +2252,7 @@ class Agent:
             c = self.roots.get(s.id)
             if c is not None:
                 s.tokens, s.open = c.tokens, c.open
-            s.items.extend(items)
+            s.items.extend(r.snapshot()[0])
             try:
                 self.save(s)
             except OSError as ex:
@@ -2122,6 +2283,7 @@ class Agent:
             forced = ("skill", {"name": cmd})
         if not cmd and c.tokens and _PUSHBACK.search(message):
             self._bets(s, c, ev, opts)
+        c.course = _new_course()                 # a new request: the count of the steps without progress restarts
         self._user_message(s, c, message, ev, opts)
         if forced:
             self._forced_call(s, c, forced[0], forced[1], ev, opts)
@@ -2152,6 +2314,7 @@ class Agent:
                 ev({"type": "notice", "text": "Uso: /goal <obiettivo> avvia un obiettivo; /goal da solo riprende quello "
                                               "in pausa; /goal stop lo annulla."})
             return
+        c.course = _new_course()
         s.goal = {"text": rest, "status": "active", "rounds": 0, "max_rounds": GOAL_MAX_ROUNDS,
                   "started": time.time(), "evidence": ""}
         ev({"type": "goal", "goal": dict(s.goal)})
@@ -2208,26 +2371,21 @@ class Agent:
         if not cands:
             return
         s = max(cands, key=lambda x: x.updated)
-        r = Run(s.id)
+        r = Run(s.id, keep=("compact",))
         r.base = len(s.items)
         with self.lock:
             if self.runs.get(s.id) and not self.runs[s.id].done:
                 return
             self.runs[s.id] = r
         c = self._root(s)
-        items = []
-
-        def ev(d):
-            if d["type"] == "compact":
-                items.append(dict(d))
-            r.emit(d)
+        ev = r.emit
         opts = {"temperature": None, "max_tokens": 4096, "cancel": sched.preempt}
         old, old_open = list(c.tokens), c.open
         try:
             ok = self._compact(s, c, ev, opts, "idle", prio=q4sched.BACKGROUND)
             if ok:
                 s.tokens, s.open = c.tokens, c.open
-                s.items.extend(items)
+                s.items.extend(r.snapshot()[0])
                 self.save(s)
                 self._warm(c)            # read the new prompt now and keep its state in the cache
             else:

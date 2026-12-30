@@ -797,7 +797,13 @@ def make_handler(srv):
                 s = srv.agent.get(p.rsplit("/", 1)[1])
                 if not s:
                     return self._json(404, {"error": {"message": "no such session"}})
-                return self._json(200, srv.agent.session_json(s))
+                q = urllib.parse.parse_qs(self.path.partition("?")[2])
+                try:                             # ?limit=N: the last page; &before=I: the page before item I
+                    limit = int(q.get("limit", ["0"])[0])
+                    before = int(q["before"][0]) if "before" in q else None
+                except ValueError:
+                    return self._json(400, {"error": {"message": "limit e before devono essere numeri"}})
+                return self._json(200, srv.agent.session_json(s, limit, before))
             gp = self.path.split("?")[0].rstrip("/")
             if gp in ("/v1/models", "/models") or gp.startswith(("/v1/models/", "/models/")):
                 # one model, in the OpenAI and the Anthropic shape at once; any id asked for is this model
