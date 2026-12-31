@@ -825,6 +825,13 @@ def _request_text(turn):
     return after.partition(CURRENT_REQUEST)[2].strip()
 
 
+LOST_GPU_NOTICE = ("La scheda video ha smesso di rispondere: riavvio il motore (circa due minuti) e riprendo da qui, "
+                   "senza perdere il lavoro.")
+BACK_NOTICE = "Motore riavviato: riprendo da dove ero."
+LOST_CALL_NOTE = ("Interrupted: the program that runs your tools was restarted during this call, so its result is lost. "
+                  "It may have run in part or completely. Check the state of the files, then repeat the call if needed. "
+                  "Background commands were stopped too.")
+
 ITEM_TYPES = ("user", "reasoning", "content", "tool_call", "tool_result", "stats", "error", "notice",
               "agent_start", "agent_end", "board", "compact", "goal", "goal_round")
 
@@ -871,6 +878,10 @@ class Run:
         self.steer = []               # steering messages not yet taken into the conversation
         self.steer_evt = threading.Event()
         self.closing = False          # the loop has ended: a new message goes to the queue instead
+        self.job = {}                 # what start() was asked, for park()
+        self.phase = ""               # loop: generating; tools: running the calls of the root conversation
+        self.parked = False           # stopped by a broken GPU: it goes on in the next process
+        self.again = self.again_at = 0    # how many times in a row it was put aside, and at which length
 
     def emit(self, d):
         with self.cv:
@@ -2071,6 +2082,16 @@ class Agent:
         are never identical (new regexes, new workarounds), so the harness watches the course, not the calls:
         a run of failures, a checkpoint every CHECK_EVERY steps, and a last generation without tools when the
         steps run out, so that there is always a report."""
+        run = opts.get("run") if not c.aid else None
+        if run is None:
+            return self._steps(s, c, emit, max_steps, opts)
+        run.phase = "loop"
+        final = self._steps(s, c, emit, max_steps, opts)
+        run.phase = ""                       # an error leaves it as it was, for park()
+        return final
+
+    def _steps(self, s, c, emit, max_steps, opts):
+        run = opts.get("run") if not c.aid else None
         final = ""
         types = self._types(c)
         state = {"recent": []}
@@ -2135,8 +2156,12 @@ class Agent:
             if finish == "cancelled" or not calls:
                 return final
             bad_calls = 0
+            if run:
+                run.phase = "tools"
             self._run_calls(s, c, calls, emit, opts,
                             after=lambda oks, step=step: self._course_note(oks, step, max_steps, state, emit, c))
+            if run:
+                run.phase = "loop"
             if opts["cancel"].is_set():
                 return final
             self._take_steer(s, c, emit, opts)
@@ -2202,7 +2227,7 @@ class Agent:
         c.tokens = c.tokens + (self._close_assistant() if c.open else []) + turn + self._assistant_open(c)
         c.open = True
 
-    def start(self, s, message, auto_approve=None, temperature=None, max_tokens=4096, auto=None):
+    def start(self, s, message, auto_approve=None, temperature=None, max_tokens=4096, auto=None, again=(0, 0)):
         """Starts working on a user message in a background thread; returns its Run."""
         with self.lock:
             r = self.runs.get(s.id)
@@ -2210,6 +2235,8 @@ class Agent:
                 raise ValueError("questa chat sta già lavorando: aspetta che finisca o fermala")
             r = Run(s.id)
             r.base = len(s.items)
+            r.job = {"message": message, "temperature": temperature, "max_tokens": max_tokens}
+            r.again, r.again_at = again
             self.runs[s.id] = r
             self.sessions[s.id] = s
             s.updated = time.time()
@@ -2224,9 +2251,80 @@ class Agent:
             return True
         return False
 
+    # ---- a new process after the GPU context broke (q4sched.GpuLost, q4server.supervise) ----
+    def _parked_file(self):
+        return os.path.join(self.store, "parked.txt")
+
+    @staticmethod
+    def parked_variant(store):
+        """The model loaded when the GPU broke: it may have been chosen after the start."""
+        try:
+            with open(os.path.join(store, "parked.txt"), encoding="utf-8") as f:
+                return json.load(f)["variant"]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def park(self, wait=20):
+        """Puts aside the chats at work, for unpark() in the next process. A run stops by itself at its next use of
+        the engine; one still in a tool after wait seconds is put aside as it is."""
+        t = time.time()
+        while time.time() - t < wait and any(not r.done and not r.parked for r in list(self.runs.values())):
+            time.sleep(0.1)
+        out = []
+        for sid, r in list(self.runs.items()):
+            s, c = self.sessions.get(sid), self.roots.get(sid)
+            if r.done or s is None or r.cancel.is_set() or "user" not in r.keep:       # keep: an idle compaction
+                continue
+            m = dict(r.job, id=sid, phase=r.phase, pending=r.steer + self.pending.get(sid, []))
+            if c is not None and r.phase == "tools":            # a call without its result: the model must know
+                c.tokens = c.tokens + self._close_assistant() + self._tool_turn(LOST_CALL_NOTE) + self._assistant_open(c)
+                m["phase"], c.open = "loop", True
+            if c is not None:
+                s.tokens, s.open = c.tokens, c.open
+            m["n"] = r.again + 1 if r.again and len(s.tokens) <= r.again_at else 1
+            m["at"] = len(s.tokens)
+            s.items.extend(r.snapshot()[0])
+            if not r.parked:
+                s.items.append({"type": "notice", "text": LOST_GPU_NOTICE})
+            try:
+                self.save(s)
+                out.append(m)
+            except OSError as ex:
+                sys.stderr.write("park: %s\n" % ex)
+        with open(self._parked_file(), "w", encoding="utf-8") as f:
+            json.dump({"variant": getattr(self.srv, "variant", None), "chats": out}, f, ensure_ascii=False)
+
+    def unpark(self):
+        """Goes on with the chats park() put aside, each from the step it was at."""
+        try:
+            with open(self._parked_file(), encoding="utf-8") as f:
+                parked = json.load(f)["chats"]
+            os.remove(self._parked_file())
+        except (OSError, ValueError, KeyError):
+            return
+        for m in parked:
+            s = self.get(m["id"])
+            if s is None:
+                continue
+            if m["pending"]:
+                self.pending[s.id] = m["pending"]
+            msg, active = m["message"], bool(s.goal and s.goal["status"] == "active")
+            if m["n"] >= 3:                  # the same step broke the GPU three times
+                if active:
+                    s.goal["status"] = "paused"
+                s.items.append({"type": "error", "text": "La scheda video si è bloccata tre volte allo stesso punto: "
+                                "mi fermo qui. Scrivi un messaggio (o /goal) per riprovare."})
+                self.save(s)
+                continue
+            if m["phase"] == "loop":
+                msg = None
+            elif active:                     # between two rounds of a goal: as when the user resumes it
+                s.goal["status"], msg = "paused", "/goal"
+            self.start(s, msg, None, m["temperature"], m["max_tokens"], auto=BACK_NOTICE, again=(m["n"], m["at"]))
+
     def _run(self, s, r, message, auto_approve, temperature, max_tokens, auto=None):
         """auto: a turn the harness started (a background command ended), shown as this notice instead of the
-        user's bubble; message is then the note the model gets."""
+        user's bubble; message is then the note the model gets, or None to go on from where the chat is."""
         ev = r.emit
         if auto_approve is not None:          # old clients: a yes/no per message
             s.approval = "auto" if auto_approve else s.approval
@@ -2234,32 +2332,47 @@ class Agent:
                 "steer": r.steer_evt, "run": r}
         try:
             ev({"type": "notice", "text": auto} if auto else {"type": "user", "text": message})
-            if not s.title:
+            if not s.title and message is not None:
                 s.title = message.strip().splitlines()[0][:70] if message.strip() else "(senza titolo)"
             c = self._root(s)
             self._sync_env(s, c)
-            self._turn(s, c, message, ev, opts)
+            if message is not None:
+                self._turn(s, c, message, ev, opts)
+            elif s.goal and s.goal["status"] == "active":
+                self._goal_loop(s, c, ev, opts, first=None)
+            else:
+                self._loop(s, c, ev, MAX_STEPS, opts)
+        except q4sched.GpuLost as ex:
+            if getattr(self.srv, "supervised", False):
+                ev({"type": "notice", "text": LOST_GPU_NOTICE})
+                r.parked = True              # not done: its clients wait for the next process
+                return
+            ev({"type": "error", "text": str(ex)})
         except Exception as ex:  # noqa: BLE001
             ev({"type": "error", "text": str(ex) if isinstance(ex, ValueError) else "%s: %s" % (type(ex).__name__, ex)})
         finally:
-            with self.lock:              # steering that came too late for this run: first in the queue
-                r.closing = True
-                if r.steer:
-                    self.pending[s.id] = r.steer + self.pending.get(s.id, [])
-                    r.steer = []
-                for t, short in self.job_notes.pop(s.id, []):     # ended jobs the model was not told of yet
-                    self.pending.setdefault(s.id, []).append({"id": uuid.uuid4().hex[:10], "text": t, "auto": short})
-            c = self.roots.get(s.id)
-            if c is not None:
-                s.tokens, s.open = c.tokens, c.open
-            s.items.extend(r.snapshot()[0])
-            try:
-                self.save(s)
-            except OSError as ex:
-                r.emit({"type": "error", "text": "salvataggio non riuscito: %s" % ex})
-            r.emit({"type": "done", "session": s.id, "title": s.title})
-            r.finish()
-            self._next_queued(s, r, temperature, max_tokens)
+            if not r.parked:
+                self._run_end(s, r, temperature, max_tokens)
+
+    def _run_end(self, s, r, temperature, max_tokens):
+        with self.lock:              # steering that came too late for this run: first in the queue
+            r.closing = True
+            if r.steer:
+                self.pending[s.id] = r.steer + self.pending.get(s.id, [])
+                r.steer = []
+            for t, short in self.job_notes.pop(s.id, []):     # ended jobs the model was not told of yet
+                self.pending.setdefault(s.id, []).append({"id": uuid.uuid4().hex[:10], "text": t, "auto": short})
+        c = self.roots.get(s.id)
+        if c is not None:
+            s.tokens, s.open = c.tokens, c.open
+        s.items.extend(r.snapshot()[0])
+        try:
+            self.save(s)
+        except OSError as ex:
+            r.emit({"type": "error", "text": "salvataggio non riuscito: %s" % ex})
+        r.emit({"type": "done", "session": s.id, "title": s.title})
+        r.finish()
+        self._next_queued(s, r, temperature, max_tokens)
 
     def _turn(self, s, c, message, ev, opts):
         kind = s.kind()
@@ -2322,7 +2435,8 @@ class Agent:
 
     def _goal_loop(self, s, c, ev, opts, first):
         g = s.goal
-        self._user_message(s, c, first, ev, opts)
+        if first is not None:                # None: the round goes on from where it was
+            self._user_message(s, c, first, ev, opts)
         while True:
             self._loop(s, c, ev, MAX_STEPS, opts)
             if opts["cancel"].is_set():

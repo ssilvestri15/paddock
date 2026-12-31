@@ -16,6 +16,11 @@ what can be borrowed is its scheduler and its KV cache management:
 import ctypes, json, os, threading, time, uuid
 from contextlib import contextmanager
 
+
+class GpuLost(BaseException):
+    """The CUDA context of this process is broken: every later call fails, whatever is freed, and only a new process
+    works. Not an Exception, so that nothing on the way takes it for the error of a tool or of a subagent."""
+
 INTERACTIVE, BACKGROUND = 0, 1
 
 

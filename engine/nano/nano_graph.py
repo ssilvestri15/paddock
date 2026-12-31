@@ -162,6 +162,14 @@ class Graphed(NF.Fast):
         x = np.zeros(5, np.int64); self.lib.nano_io_stats(x.ctypes.data)
         return x                                       # reads issued, ready hits, hits on reads in flight
 
+    def _warm_stream(self):
+        """The stream of the warm-up run before a graph capture, always the same one: cuBLAS keeps a work area (8 MB, in a
+        20 MB block) for every stream that used it, and a new stream per capture left 20 MB behind each time, up to
+        the 32 streams of PyTorch's pool (640 MB, five experts per layer)."""
+        if getattr(self, "_wst", None) is None:
+            self._wst = torch.cuda.Stream()
+        return self._wst
+
     # ------------------------------------------------------------ static state <-> eager state
     def _kv_alloc(self):
         """The attention caches, once: in bf16 (the release runs them in FP8), written by the prefill and the decode
@@ -436,7 +444,7 @@ class Graphed(NF.Fast):
         self._to_static()
         snap = ({i: t.clone() for i, t in self.sS.items()}, {i: {n: t.clone() for n, t in d.items()} for i, d in self.sT.items()})
         pool = torch.cuda.graph_pool_handle()
-        s = torch.cuda.Stream()
+        s = self._warm_stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):                     # warm-up run (allocator, cuBLAS handles), not captured
             gen = self._program()

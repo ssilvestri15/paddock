@@ -14,6 +14,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+RESTART = 75               # exit code of a server whose GPU context broke: supervise() starts another one
+
+
+def supervise():
+    """Runs the server in a child process and starts it again when it ends with RESTART. This process never touches
+    the GPU; the child dies with it (job object)."""
+    import signal
+    from ctypes import wintypes as W
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.restype = W.HANDLE
+    k32.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    job, info = k32.CreateJobObjectW(None, None), (ctypes.c_uint32 * 36)()      # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    info[4] = 0x2000                                                            # LimitFlags: KILL_ON_JOB_CLOSE
+    k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+    signal.signal(signal.SIGINT, signal.SIG_IGN)                                # Ctrl+C reaches the child too
+    starts = []
+    while True:
+        starts = [t for t in starts if time.time() - t < 1800] + [time.time()]
+        p = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__)] + sys.argv[1:], stdin=subprocess.DEVNULL,
+                             stdout=sys.stdout, stderr=sys.stderr, env=dict(os.environ, PADDOCK_WORKER="1"))
+        k32.AssignProcessToJobObject(job, int(p._handle))
+        code = p.wait()
+        if code != RESTART or len(starts) >= 6:
+            return code
+        print("q4server: la scheda video ha smesso di rispondere, riavvio il motore (%d)" % len(starts), flush=True)
+        time.sleep(2)
+
+
+if __name__ == "__main__" and os.name == "nt" and "--nano" in sys.argv and "PADDOCK_WORKER" not in os.environ:
+    sys.exit(supervise())                  # before the heavy imports: this process stays small
 import q4tok  # noqa: E402
 import q4agent, q4anthropic, q4par, q4sched, q4voice, q4lan, q4qr  # noqa: E402
 
@@ -325,6 +356,7 @@ class Server:
     token = ""          # the access key of paddock.exe (PADDOCK_TOKEN); empty: no gate
     def __init__(self, args):
         self.args = args
+        self.supervised = os.environ.pop("PADDOCK_WORKER", None) is not None    # popped: not for the agent's commands
         self.tok = q4tok.Q4Tokenizer(args.model)
         env = jinja2.Environment(trim_blocks=False, lstrip_blocks=False, keep_trailing_newline=True)
 
@@ -386,9 +418,12 @@ class Server:
         a = self.args
         if is_nano(self.variant):    # Mistral 5 Nano through the Qwen4-format adapter (q4nano.py)
             import q4nano
-            return q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts,
-                                     edit=a.nano_edit if self.variant == "nano_unc" else None,
-                                     states=(a.kv_cache.rstrip("/\\") + "_nano", int(a.kv_cache_gb * (1 << 30))))
+            e = q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts,
+                                  edit=a.nano_edit if self.variant == "nano_unc" else None,
+                                  states=(a.kv_cache.rstrip("/\\") + "_nano", int(a.kv_cache_gb * (1 << 30))))
+            if self.supervised:
+                e.on_dead = lambda: threading.Thread(target=self._gpu_lost, args=(e,), daemon=True).start()
+            return e
         e = Engine(a.dll, a.model, a.ctx, a.threads, a.expert_stats, a.vram_reserve, parallel=0 if a.mtp else a.parallel)
         if self.cache:            # states are valid only for the same weights and context size
             self.cache.tag = "st2|%s|%s|%s|%d|mtp%d" % (os.path.basename(a.model), self.variant, a.override or "", a.ctx, e.mtp)
@@ -396,6 +431,15 @@ class Server:
             e.turn_end = self.tok.im_end
             e.newline_ids = set(self.tok.encode("\n"))
         return e
+
+    def _gpu_lost(self, e):
+        """The GPU context broke: the chats at work are put aside, then a new process takes over (supervise)."""
+        try:
+            self.agent.park()
+            if e.states:
+                e.states.flush(20)           # the states of the chats are on the CPU: still good
+        finally:
+            os._exit(RESTART)
 
     @property
     def model_name(self):
@@ -1249,6 +1293,8 @@ def main():
         os.environ["Q4E_EXPERTS"] = str(args.experts)
     if args.expert_stats and not os.path.exists(args.expert_stats):
         args.expert_stats = None
+    v = q4agent.Agent.parked_variant(args.sessions)       # the server starts again after the GPU broke
+    args.variant = v if v in VARIANTS else args.variant
     token = os.environ.pop("PADDOCK_TOKEN", "")     # popped: the agent's commands and MCP servers never see it
     srv = Server(args)
     srv.token = token
@@ -1261,6 +1307,7 @@ def main():
             print("q4server: LAN access not started: " + str(srv.lan.error), flush=True)
     print(f"q4server: {srv.model_name} on http://{args.host}:{args.port}/v1", flush=True)
     print(f"q4server: GUI on http://{args.host}:{args.port}/  (agent workspace: {srv.agent.workspace})", flush=True)
+    srv.agent.unpark()
     httpd.serve_forever()
 
 

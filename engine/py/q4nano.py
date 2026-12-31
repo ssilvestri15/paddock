@@ -9,7 +9,7 @@ into Qwen4 text and ids (</think>, <tool_call><function=...>..., <|im_end|>).
 Nano's state is recurrent (GDP layers) and cannot be rewound, so the adapter keeps snapshots of the state at the
 start of its last generations: a new request resumes from the longest one its tokens still match.
 """
-import codecs, json, os, re, sys, threading, time
+import codecs, json, os, re, sys, threading, time, traceback
 
 import torch
 
@@ -30,7 +30,7 @@ NANO_MIN_P = float(os.environ.get("NANO_MIN_P", "0.05"))
 import nano_ref as R, nano_gen as G, nano_graph as NG      # noqa: E402
 import nano_one as NO                                       # noqa: E402
 
-import q4agent                                              # noqa: E402
+import q4agent, q4sched                                     # noqa: E402
 
 BLOCK = re.compile(r"<\|im_start\|>(\w+)\n(.*?)(<\|im_end\|>\n?|$)", re.S)
 TOOLS = re.compile(r"\n*# Tools\n\nYou may call one or more functions.*?<tools>\n(.*?)</tools>\n\nIf you choose to call a "
@@ -42,8 +42,30 @@ CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*(?:</to
 
 _BLOCKED0 = {k: set(v) for k, v in R.BLOCKED.items()}    # the default block, put back after the uncensored variant
 
+
+def _guard(f):
+    """An error of the engine: when it broke the CUDA context (on Windows a launch can fail with "out of memory" with
+    GBs free, and then everything fails), it becomes GpuLost and the server starts a new process."""
+    def g(self, *a, **k):
+        if self.dead:
+            raise q4sched.GpuLost(self.dead)
+        try:
+            return f(self, *a, **k)
+        except Exception as ex:
+            if self.gpu_ok():
+                raise
+            self.dead = "%s: %s" % (type(ex).__name__, str(ex).split("\n")[0])
+            print("nano: la scheda video non risponde più\n" + traceback.format_exc(), flush=True)
+            if self.on_dead:
+                self.on_dead()
+            raise q4sched.GpuLost(self.dead) from ex
+    return g
+
+
 class NanoEngine:
     MAX_SNAPS = 3
+    dead = ""                   # why the GPU context is lost, once it is
+    on_dead = None              # called then, once
     always_thinks = True        # it reasons even in a turn opened with empty reasoning (its effort is in the head)
 
     def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None):
@@ -147,6 +169,16 @@ class NanoEngine:
         self._plan = (len(self.hist), [x] + self.pending)
         return x
 
+    @staticmethod
+    def gpu_ok():
+        """Whether the CUDA context still works (a full VRAM is not a broken one)."""
+        try:
+            torch.cuda.synchronize()
+            return True
+        except Exception:
+            return False
+
+    @_guard
     def prefill(self, tokens, smp, cancel=None):
         x = self._undelivered(list(tokens))
         if x is not None:
@@ -276,6 +308,7 @@ class NanoEngine:
             return list(h) + rest + nano[j:]
         return list(h) + nano[j:]
 
+    @_guard
     def step(self, tok, smp):
         self.hist.append(tok)
         if self.pending:

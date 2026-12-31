@@ -899,7 +899,7 @@ async function post(url, body) {
 }
 async function loadInfo() {
   try { st.info = await (await fetch("/api/info")).json(); } catch (e) { setEngine(null); setTimeout(loadInfo, 3000); return; }
-  const i = st.info;
+  const i = st.info; st.down = false;
   $("modelname").textContent = i.model + (i.variant === "uncensored" ? " · uncensored" : "");
   setEngine(i.sched);
   $("mic").hidden = !(i.voice && i.voice.available);
@@ -1229,7 +1229,7 @@ async function shutdown() {
 function setRunning(on) { st.running = on; applyHeader(); renderQueue(); if (st.goal) showGoal(st.goal); }
 function closeStream() { if (st.es) { st.es.close(); st.es = null; } }
 function clearView() { closeStream(); older = null; stick = true; $("msgs").innerHTML = ""; resetViews(); st.goal = null; showGoal(null); st.queued = []; st.steering = []; renderQueue(); }
-function newChat() { clearView(); st.session = null; setRunning(false); setCtx(0, 0); loadSessions(); $("input").focus(); $("app").classList.remove("mobile"); refreshPanel(true); }
+function newChat() { opening++; clearView(); st.session = null; setRunning(false); setCtx(0, 0); loadSessions(); $("input").focus(); $("app").classList.remove("mobile"); refreshPanel(true); }
 let opening = 0;
 const PAGE = 120;                       /* events in a page of a chat: the last one first, the older ones going up */
 let older = null;                       /* {id, start}: what comes before the first event drawn */
@@ -1265,7 +1265,14 @@ async function loadOlder() {
 async function openSession(id) {
   const my = ++opening;
   let s;
-  try { s = await (await fetch("/api/sessions/" + id + "?limit=" + PAGE)).json(); } catch (e) { return; }
+  try { s = await (await fetch("/api/sessions/" + id + "?limit=" + PAGE)).json(); } catch (e) {
+    /* the server is starting again (it does by itself when the GPU stops answering): the chat comes back with it */
+    if (my === opening && !$("offline")) {
+      if (!st.down) { st.down = true; loadInfo(); }      /* it asks again by itself until the server answers */
+      setTimeout(() => { if (my === opening) openSession(id); }, 3000);
+    }
+    return;
+  }
   if (my !== opening || s.error) return;
   clearView();
   st.session = { id: s.id, mode: s.mode, effort: s.effort, workspace: s.workspace, title: s.title, approval: s.approval, env: s.env, folders: s.folders };

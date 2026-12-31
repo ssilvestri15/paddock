@@ -41,14 +41,16 @@ class One(NG.Graphed):
         self.P = getattr(self, "pack_len", 3 * k + 768)
         moes = [i for i, kind, jj, fk in self.m.blocks if fk == "E"]
         nl = len(moes)
-        self.h_pack, d_pack = mapped(nl * self.P * 4)
-        self.h_out, d_out = mapped(nl * 768 * 4)
-        self.h_flag, d_flag = mapped(64)
+        # the same mapped buffers at every capture (they were never freed): cleared, no graph uses them now
+        self._maps = getattr(self, "_maps", None) or [(n, *mapped(n)) for n in (nl * self.P * 4, nl * 768 * 4, 64)]
+        for n, h, _ in self._maps:
+            ctypes.memset(h, 0, n)
+        (_, self.h_pack, d_pack), (_, self.h_out, d_out), (_, self.h_flag, d_flag) = self._maps
         self.flags = (ctypes.c_uint * 16).from_address(self.h_flag)
         self.tick = 64
         self.flags[4] = self.tick                       # the graph reads the token's tick at flags[4]
         d_tick = d_flag + 16
-        s = torch.cuda.Stream()
+        s = self._warm_stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):                     # warm-up run, not captured
             gen = self._program()
@@ -618,6 +620,7 @@ class Fused(One):
         self.pack_dev = None
         import gc
         gc.collect()
+        torch._C._cuda_clearCublasWorkspaces()  # the graph's work area: it kept a block of its memory pool in VRAM
         torch.cuda.empty_cache()
 
     def _route_post(self, j):
