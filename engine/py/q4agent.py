@@ -556,12 +556,14 @@ CHECK_NOTE = (
 # signs are counted together, because each one alone is normal work: steps since a file that is not brand new was
 # changed (a probe written now and touched up is not a correction), and reads of a part of a file already read and
 # not changed since. A long search for information or the writing of new files does not read the same things again.
+# A correction counts only until a command shows that it changed nothing: when the same test or program gives the same
+# output as before it, the count goes on from where it was (rewriting a line that was already right is not progress).
 STUCK_STEPS, STUCK_REREADS = 30, 8
 STUCK_NEW = 25            # steps after which a file written in this work counts as part of it, not as a new probe
 STUCK_NOTE = (
-    "[paddock harness: in the last %d tool steps no existing file of the work was corrected, and %d times you read "
-    "again something that had not changed%s. You are probably going in circles. Answer this once, before any other "
-    "call, in a few lines:\n"
+    "[paddock harness: in the last %d tool steps no correction to an existing file changed the result of the tests or "
+    "programs you run, and %d times you read again something that had not changed%s. You are probably going in "
+    "circles. Answer this once, before any other call, in a few lines:\n"
     "1. what these steps ruled out, each with its proof;\n"
     "2. which results do not match what you expected (both values), also those you believe already explained: did "
     "you check the explanation?\n"
@@ -654,9 +656,15 @@ GOAL_CONTINUE = (
 VERIFY_TASK = (
     "Check, independently and with your tools, whether this goal has really been achieved.\n\n"
     "Goal:\n{goal}\n\nThe agent that worked on it claims:\n{evidence}\n\n"
-    "Do not trust the claim: look at the actual files, run read-only checks where possible, and look for "
-    "anything missing or wrong. Start your report with exactly VERIFIED or NOT VERIFIED on the first line, "
-    "then explain briefly."
+    "Do not trust the claim: look at the actual files, and look for anything missing or wrong. If the goal is "
+    "something that runs, run it with shell and look at what it really produces, as its user would see it: reading "
+    "the code is not enough. Passing tests prove little when they were written by the same agent, above all if they "
+    "compare fixed values copied from the program's own output. That an output changes does not prove that it is the "
+    "right one: say what it IS. You cannot see pictures, but you can turn one into text (sample it into rows of "
+    "characters, large enough to read the words on it), and say what it shows. Write the files you need only in the "
+    "temporary folder ($env:TEMP), and change nothing in the workspace. If you could not run something, say so.\n\n"
+    "Start your report with exactly VERIFIED or NOT VERIFIED on the first line, then explain briefly: what you ran, "
+    "what you saw, what is wrong."
 )
 
 TOOL_CONTINUE = 3                 # continuations of a tool call cut by the token limit (a long write)
@@ -730,7 +738,19 @@ DUP_NOTE = ("[paddock harness: you already made this call, or an almost identica
 
 
 def _new_course():
-    return {"step": 0, "since": 0, "born": {}, "seen": {}, "rereads": {}, "told": 0}
+    return {"step": 0, "since": 0, "born": {}, "seen": {}, "rereads": {}, "told": 0,
+            "fixes": 0, "probes": 0, "runs": {}, "held": None, "ran": False, "last": -STUCK_STEPS}
+
+
+_BUILD = re.compile(r"(?i)^(&\s*)?\S*\b(clang(\+\+|-cl)?|gcc|g\+\+|cl|rustc|csc|javac|tsc|cmake|ninja|make|msbuild|"
+                    r"(cargo|dotnet|go|npm run) build)(\.exe)?(\s|$)|^(cd|set-location)\s")
+
+
+def _run_key(command):
+    """What a command runs, without the builds before it: the same test is often built with other options. "" if
+    it only builds."""
+    parts = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"&&|;|\n", str(command))]
+    return "; ".join(p for p in parts if p and not _BUILD.match(p))[:400]
 
 
 def _call_sig(name, args):
@@ -1826,12 +1846,13 @@ class Agent:
             return True, ("The goal is marked as blocked. Tell the user briefly what was done and exactly what you "
                           "need from them to continue.")
         verifier = self._conv("sub", s.effort, c.workspace, True, aid=uuid.uuid4().hex[:8], role="verificatore")
+        verifier.tools = verifier.tools + ["shell", "job_stop"]     # to run what it checks, under the same approvals
         system = SUB_SYSTEM.format(role="verifier", parent="the goal harness", ws=verifier.workspace, board="",
-                                   ro=" You have read-only tools: you check, you do not fix.",
+                                   ro=" You check, you do not fix: shell is only for running and measuring.",
                                    lines=READ_DEFAULT_LINES)
         report = self._run_child(s, c, verifier, system,
                                  VERIFY_TASK.format(goal=g["text"], evidence=evidence or "(none)"),
-                                 emit, opts, MAX_SUB_STEPS, True)
+                                 emit, opts, MAX_SUB_STEPS, False)
         first = report.strip().splitlines()[0].upper().lstrip("*# ") if report.strip() else ""
         if first.startswith("VERIFIED"):
             g["status"], g["evidence"] = "achieved", evidence
@@ -1877,7 +1898,7 @@ class Agent:
         if allowed and not opts["cancel"].is_set():
             self._ledger_add(c, name, args, good)
             if ok:
-                self._watch_course(c, name, args)
+                self._watch_course(c, name, args, out)
         return out, good and not dup
 
     def _calls_parallel(self, s, c, calls, idx, results, oks, emit, opts):
@@ -2021,8 +2042,31 @@ class Agent:
                 return ("call #%d" % e["n"], "it worked" if e["ok"] else "it failed")
         return None
 
-    def _watch_course(self, c, name, args):
+    def _watch_run(self, w, args, out):
+        """A command run again after a correction tells whether the correction changed anything."""
+        key, text = _run_key(args.get("command", "")), re.sub(r"\[exit code 0\]|\s+", " ", out or "").strip()
+        if not key or not text or args.get("background"):
+            return
+        w["ran"] = True
+        old = w["runs"].pop(key, None)
+        w["runs"][key] = (hash(text), w["fixes"], w["probes"])
+        if len(w["runs"]) > 200:
+            del w["runs"][next(iter(w["runs"]))]
+        if old is None or old[1] == w["fixes"]:
+            return                             # never run before, or nothing corrected since
+        if old[0] != hash(text):
+            if old[2] == w["probes"]:          # no probe was rewritten meanwhile: it is the correction that shows
+                w.update(since=w["step"], rereads={}, told=0, held=None)
+        elif w["held"]:
+            since, rereads, told = w["held"]
+            for p, n in w["rereads"].items():
+                rereads[p] = rereads.get(p, 0) + n
+            w.update(since=since, rereads=rereads, told=told, held=None)
+
+    def _watch_course(self, c, name, args, out=""):
         """Keeps count of the corrections and of the repeated reads, for _stuck_note."""
+        if name == "shell" and isinstance(args, dict):
+            return self._watch_run(c.__dict__.setdefault("course", _new_course()), args, out)
         if name not in CHANGE_TOOLS and name != "read" or not isinstance(args, dict) or not args.get("path"):
             return
         w = c.__dict__.setdefault("course", _new_course())
@@ -2032,7 +2076,12 @@ class Agent:
             return
         if name in CHANGE_TOOLS:
             if w["step"] - w["born"].setdefault(path, w["step"] if name == "write" else -STUCK_NEW) >= STUCK_NEW:
+                w["fixes"] += 1
+                if w["held"] is None or w["ran"]:          # corrections in a row are judged together
+                    w["held"], w["ran"] = (w["since"], w["rereads"], w["told"]), False
                 w.update(since=w["step"], rereads={}, told=0)
+            else:
+                w["probes"] += 1
             return
         try:
             st = os.stat(path)
@@ -2048,12 +2097,14 @@ class Agent:
         """The note for a model that goes in circles, or ""."""
         w = c.__dict__.setdefault("course", _new_course())
         steps, reads = w["step"] - w["since"], sum(w["rereads"].values())
+        if w["step"] - w["last"] < STUCK_STEPS:
+            return ""
         if steps < STUCK_STEPS * (w["told"] + 1) or reads < STUCK_REREADS * (w["told"] + 1):
             return ""
-        w["told"] += 1
+        w["told"], w["last"] = w["told"] + 1, w["step"]
         top = sorted(w["rereads"].items(), key=lambda x: -x[1])[:3]
         names = " (%s)" % ", ".join("%s: %d" % (re.sub(r"[^\w.-]", "_", os.path.basename(p))[:40], n) for p, n in top)
-        emit({"type": "notice", "text": "%d passi senza correzioni, con le stesse letture ripetute: chiesto al modello "
+        emit({"type": "notice", "text": "%d passi senza correzioni utili, con le stesse letture ripetute: chiesto al modello "
                                         "di fare il punto e cambiare strada." % steps})
         return STUCK_NOTE % (steps, reads, names, STUCK_AGAIN % w["told"] if w["told"] > 1 else "")
 
