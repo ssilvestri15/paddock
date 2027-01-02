@@ -223,6 +223,15 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
 #rec .wave { display: flex; align-items: center; justify-content: flex-end; gap: 2px; height: 22px; flex: 1; overflow: hidden; }
 #rec .wave i { width: 3px; border-radius: 2px; background: var(--text2); min-height: 2px; flex: none; }
 #rec .tm { font-size: 13px; color: var(--text3); min-width: 32px; text-align: right; }
+#atts { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 14px 0; }
+#atts .att { position: relative; width: 64px; height: 64px; border-radius: 10px; background: var(--field); box-shadow: inset 0 0 0 1px var(--line2); }
+#atts .att img { width: 100%; height: 100%; object-fit: cover; border-radius: 10px; display: block; }
+#atts .att.up img { opacity: .4; }
+#atts .att button { position: absolute; top: -7px; right: -7px; width: 24px; height: 24px; border-radius: 50%; background: #2c2c32; color: var(--text); display: grid; place-items: center; box-shadow: 0 0 0 2px var(--raised); }
+#card.drop { box-shadow: inset 0 0 0 2px var(--red); }
+.pics { display: flex; flex-wrap: wrap; gap: 6px; }
+.pics + .txt:not(:empty) { margin-top: 8px; }
+.pics img { max-width: min(100%, 320px); max-height: 260px; border-radius: 10px; display: block; cursor: zoom-in; }
 #ctrls { display: flex; align-items: center; gap: 4px; padding: 4px 8px 8px; }
 .opt { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 9px; border-radius: 8px; font-size: 13px; color: var(--text2); max-width: 230px; }
 .opt:hover { background: var(--hover); color: var(--text); }
@@ -425,6 +434,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
   <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"/></symbol>
   <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 6.8-1.2"/></symbol>
   <symbol id="i-rpanel" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4 3.5 3 3-2.5L20 17"/></symbol>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
 </svg>
 <div id="app">
@@ -465,8 +475,11 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
         <div id="jobs" hidden></div>
         <div id="queue" hidden></div>
         <div id="rec" hidden></div>
+        <div id="atts" hidden></div>
         <textarea id="input" rows="1" placeholder="Scrivi un messaggio"></textarea>
         <div id="ctrls">
+          <button class="ib" id="attach" title="Allega immagini (anche incollandole o trascinandole qui)" aria-label="Allega immagini"><svg class="i"><use href="#i-image"/></svg></button>
+          <input type="file" id="pickimg" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden>
           <button class="opt" id="o-variant"><svg class="i"><use href="#i-chip"/></svg><span>Normale</span></button>
           <button class="opt" id="o-mode"><svg class="i"><use href="#i-chat"/></svg><span></span></button>
           <button class="opt" id="o-effort"><svg class="i"><use href="#i-bulb"/></svg><span></span></button>
@@ -743,7 +756,7 @@ const HOW_LABEL = { manual: "su richiesta", auto: "contesto quasi pieno", idle: 
 function onEvent(d, replay) {
   if (d.type === "user") {
     resetViews();
-    const m = el("div", "msg user"), b = el("div", "bubble"); b.textContent = d.text;
+    const m = el("div", "msg user"), b = el("div", "bubble"); fillMessage(b, d.text);
     if (d.steer) {
       m.style.flexDirection = "column"; m.style.alignItems = "flex-end";
       m.appendChild(el("span", "steer", "Guida · inviata mentre rispondeva"));
@@ -1008,7 +1021,7 @@ function applyHeader() {
   updateSend();
 }
 function updateSend() {
-  const has = $("input").value.trim().length > 0, b = $("send");
+  const has = ($("input").value.trim().length > 0 || atts.length > 0) && !atts.some((a) => !a.id), b = $("send");
   $("stop").hidden = !st.running;
   b.querySelector("use").setAttribute("href", "#i-up");
   b.title = st.running ? "Guida la risposta: il messaggio entra subito e il modello cambia rotta (Invio)" : "Invia (Invio)";
@@ -1316,6 +1329,58 @@ function follow(id, from = 0) {
   };
   es.onerror = () => { if (st.es !== es) return; closeStream(); setTimeout(() => { if (st.session && st.session.id === id) openSession(id); }, 800); };
 }
+/* ---------- pictures ----------
+   In a message's text a picture is the mark [[image:<digits>]]; the file is uploaded as soon as it is attached. */
+let atts = [];                           /* {id, url}; no id while it uploads */
+function splitMarks(text) {
+  const ids = [];
+  return { ids, text: text.replace(/\[\[image:([0-9a-f]{32})\]\]\n?/g, (_, h) => { ids.push(h); return ""; }).trim() };
+}
+function plainText(text) { const p = splitMarks(text); return p.text || (p.ids.length > 1 ? p.ids.length + " immagini" : p.ids.length ? "Immagine" : ""); }
+function fillMessage(b, text) {
+  const p = splitMarks(text);
+  if (!p.ids.length) { b.textContent = text; return; }
+  const box = el("div", "pics"), t = el("div", "txt"); t.textContent = p.text;
+  for (const id of p.ids) {
+    const im = el("img"); im.alt = "Immagine allegata"; im.loading = "lazy"; im.src = "/api/image/" + id;
+    im.onclick = () => window.open(im.src, "_blank", "noopener");
+    box.appendChild(im);
+  }
+  b.append(box, t);
+}
+function renderAtts() {
+  const box = $("atts"); box.hidden = !atts.length; box.innerHTML = "";
+  for (const a of atts) {
+    const d = el("div", "att" + (a.id ? "" : " up")), im = el("img"), x = el("button", "", icon("x", "sm"));
+    im.src = a.url; im.alt = a.id ? "Immagine da inviare" : "Caricamento…"; x.title = "Togli"; x.setAttribute("aria-label", "Togli l'immagine");
+    x.onclick = () => { atts = atts.filter((o) => o !== a); renderAtts(); };
+    d.append(im, x); box.appendChild(d);
+  }
+  updateSend();
+}
+function attach(files) {
+  files = [...files].filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return;
+  if (!st.info || !st.info.vision) { toast("Questo modello legge solo testo: per le immagini scegli Nano.", 5000); return; }
+  for (const f of files) {
+    const a = { id: null, url: URL.createObjectURL(f) };
+    atts = atts.concat(a);
+    fetch("/api/image", { method: "POST", body: f }).then(async (r) => {
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j.error && j.error.message) || r.statusText);
+      a.id = j.id; renderAtts();
+    }).catch((e) => { atts = atts.filter((o) => o !== a); renderAtts(); toast("Immagine non allegata: " + e.message, 6000); });
+  }
+  renderAtts(); $("input").focus();
+}
+$("attach").onclick = () => $("pickimg").click();
+$("pickimg").onchange = (e) => { attach(e.target.files); e.target.value = ""; };
+$("input").addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); attach(e.clipboardData.files); } });
+for (const k of ["dragover", "drop", "dragleave"]) document.addEventListener(k, (e) => {
+  if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
+  e.preventDefault(); $("card").classList.toggle("drop", k === "dragover");
+  if (k === "drop") attach(e.dataTransfer.files);
+});
 async function sendText(text, how) {     /* how: "steer", "queue" or nothing */
   const body = { message: text };
   if (st.session) { body.session = st.session.id; if (how) body[how] = true; }
@@ -1326,7 +1391,7 @@ async function sendText(text, how) {     /* how: "steer", "queue" or nothing */
     if (r.queued) { st.queued = r.queued; renderQueue(); loadSessions(); return true; }
     if (!st.session) {
       clearView();
-      st.session = { id: r.session, mode: r.mode, effort: r.effort, workspace: r.workspace, title: r.title || text.split("\n")[0].slice(0, 70), approval: r.approval, env: r.env, folders: r.folders };
+      st.session = { id: r.session, mode: r.mode, effort: r.effort, workspace: r.workspace, title: r.title || plainText(text).split("\n")[0].slice(0, 70), approval: r.approval, env: r.env, folders: r.folders };
     }
     follow(r.session); loadSessions(); refreshPanel();
     return true;
@@ -1337,10 +1402,12 @@ async function sendText(text, how) {     /* how: "steer", "queue" or nothing */
   }
 }
 async function send(queue) {
-  const text = $("input").value.trim();
-  if (!text || recording) return;
-  $("input").value = ""; autosize(); $("slash").hidden = true;
-  if (!(await sendText(text, st.running ? (queue === true ? "queue" : "steer") : null))) { $("input").value = text; autosize(); }
+  const words = $("input").value.trim(), mine = atts;
+  if (!(words || mine.length) || recording || mine.some((a) => !a.id)) return;
+  const marks = mine.map((a) => `[[image:${a.id}]]`).join("\n");
+  const text = (words.startsWith("/") ? [words, marks] : [marks, words]).filter(Boolean).join("\n");   // a command stays first
+  $("input").value = ""; atts = []; renderAtts(); autosize(); $("slash").hidden = true;
+  if (!(await sendText(text, st.running ? (queue === true ? "queue" : "steer") : null))) { $("input").value = words; atts = mine; renderAtts(); autosize(); }
   updateSend();
 }
 let jobsSig = "";
@@ -1367,7 +1434,7 @@ function renderQueue() {
   box.hidden = !q.length && !g.length; box.innerHTML = "";
   for (const m of g) {
     const r = el("div", "q st", icon("up", "sm") + '<span class="t"></span>');
-    r.querySelector(".t").textContent = "Guida in arrivo: " + m.text; r.title = "Entra appena finisce il passo in corso";
+    r.querySelector(".t").textContent = "Guida in arrivo: " + plainText(m.text); r.title = "Entra appena finisce il passo in corso";
     box.appendChild(r);
   }
   if (!q.length) return;
@@ -1381,10 +1448,10 @@ function renderQueue() {
       r.querySelector(".t").textContent = m.auto; box.appendChild(r); continue;
     }
     const r = el("div", "q", icon("queue", "sm") + '<span class="t"></span><button class="ib" title="Modifica">' + icon("edit", "sm") + '</button><button class="ib" title="Togli dalla coda">' + icon("x", "sm") + "</button>");
-    r.querySelector(".t").textContent = m.text; r.title = m.text;
+    r.querySelector(".t").textContent = plainText(m.text); r.title = plainText(m.text);
     const [ed, rm] = r.querySelectorAll("button");
     rm.onclick = () => unqueue(m.id);
-    ed.onclick = async () => { await unqueue(m.id); const t = $("input"); t.value = m.text + (t.value.trim() ? "\n" + t.value : ""); autosize(); updateSend(); t.focus(); };
+    ed.onclick = async () => { await unqueue(m.id); const t = $("input"), p = splitMarks(m.text); t.value = p.text + (t.value.trim() ? "\n" + t.value : ""); atts = atts.concat(p.ids.map((id) => ({ id, url: "/api/image/" + id }))); renderAtts(); autosize(); updateSend(); t.focus(); };
     box.appendChild(r);
   }
 }

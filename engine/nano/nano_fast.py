@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import math
 import torch.nn.functional as F
-import nano_ref as R, nano_gen as G, fp8gemv
+import nano_ref as R, nano_gen as G, fp8gemv, nano_vis
 
 D = r"C:\Users\silve\models\nemochonk\nano"
 PD = r"C:\Users\silve\models\nemochonk\nano_paddock"
@@ -875,13 +875,24 @@ class Fast(G.Gen):
         lg = self._step(ids, all_logits)
         return lg
 
+    def _rows(self, ids):
+        """The input vectors [T, 3072]: the embedding of each token, or for the positions of an image (nano_vis) the
+        vision encoder's output, which the caller left in self.img_vec under the image's key."""
+        fh, a0, rb = self._emb
+        rows, pix = np.empty((len(ids), rb // 2), np.uint16), []
+        for i, t in enumerate(ids):
+            if t >= nano_vis.IMG0:
+                pix.append(i)
+                continue
+            fh.seek(a0 + int(t) * rb); fh.readinto(memoryview(rows[i]).cast("B"))
+        x = torch.from_numpy(rows.astype(np.int32) << 16).view(torch.float32)
+        for i in pix:
+            x[i] = self.img_vec[nano_vis.key_of(ids[i])][ids[i] & 4095]
+        return x.to(self.dev)
+
     @torch.no_grad()
     def _step(self, ids, all_logits):
-        fh, a0, rb = self._emb
-        rows = np.empty((len(ids), rb // 2), np.uint16)
-        for i, t in enumerate(ids):
-            fh.seek(a0 + int(t) * rb); fh.readinto(memoryview(rows[i]).cast("B"))
-        x = torch.from_numpy(rows.astype(np.int32) << 16).view(torch.float32).to(self.dev)
+        x = self._rows(ids)
         S = x[:, None, :].repeat(1, self.m.ns, 1)
         for i, kind, jj, fk in self.m.blocks:
             j = i if fk == "E" else jj
@@ -954,12 +965,8 @@ class Fast(G.Gen):
         """Layer-major prefill of T tokens: block by block, the mixer (attention / GDP) and the dense FFN over
         sub-chunks of NANO_PSUB tokens in order (caches and recurrent states advance with them), the MoE over all T at
         once. Returns the last position's logits."""
-        fh, a0, rb = self._emb
         T = len(ids)
-        rows = np.empty((T, rb // 2), np.uint16)
-        for i, t in enumerate(ids):
-            fh.seek(a0 + int(t) * rb); fh.readinto(memoryview(rows[i]).cast("B"))
-        x = torch.from_numpy(rows.astype(np.int32) << 16).view(torch.float32).to(self.dev)
+        x = self._rows(ids)
         S = x[:, None, :].repeat(1, self.m.ns, 1)
         del x
         base, sub = self.pos, int(os.environ.get("NANO_PSUB", "1024"))

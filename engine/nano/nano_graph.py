@@ -5,7 +5,7 @@ import math, os, time
 import numpy as np
 import torch
 import torch.nn.functional as F
-import nano_ref as R, nano_fast as NF, fp8gemv
+import nano_ref as R, nano_fast as NF, fp8gemv, nano_vis
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -602,7 +602,7 @@ class Graphed(NF.Fast):
 
     @torch.no_grad()
     def step(self, ids, all_logits=False):
-        if len(ids) == 1 and not all_logits and self.pos < self.max_pos:
+        if len(ids) == 1 and not all_logits and self.pos < self.max_pos and ids[0] < nano_vis.IMG0:
             return self.decode(ids[0])
         if self.static_live:
             self._from_static()

@@ -91,6 +91,9 @@ the full notes (in Italian, with every measurement and every dead end) are in
 
 ## What you get
 
+- Pictures in the chat with Nano (attached, pasted or dropped) and in the `/v1`
+  API: its vision encoder (`engine/nano/nano_vis.py`) is read from the SSD layer
+  by layer, 2-7 seconds per picture, and keeps no memory afterwards.
 - A desktop app (Windows, a native window) with chats, an agent that can use
   tools on your computer, voice input, and a switch between Mistral 5 Nano (as
   released or uncensored) and Qwen4 with its uncensored overlay.
@@ -109,7 +112,7 @@ the full notes (in Italian, with every measurement and every dead end) are in
 You need Windows 11, an NVIDIA GPU of the RTX 40 generation with 8 GB or more,
 an Intel CPU with AVX-VNNI (12th gen or newer), 32 GB of RAM, a fast NVMe SSD
 for Nano's experts, the Visual Studio Build Tools, the CUDA toolkit and
-Python 3 with `tokenizers` and `jinja2` (and PyTorch with CUDA for Nano).
+Python 3 with `tokenizers` and `jinja2` (and PyTorch with CUDA and `pillow` for Nano).
 
 And the models:
 

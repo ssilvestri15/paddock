@@ -46,7 +46,7 @@ def supervise():
 if __name__ == "__main__" and os.name == "nt" and "--nano" in sys.argv and "PADDOCK_WORKER" not in os.environ:
     sys.exit(supervise())                  # before the heavy imports: this process stays small
 import q4tok  # noqa: E402
-import q4agent, q4anthropic, q4par, q4sched, q4voice, q4lan, q4qr  # noqa: E402
+import q4agent, q4anthropic, q4images, q4par, q4sched, q4voice, q4lan, q4qr  # noqa: E402
 
 import jinja2  # noqa: E402
 
@@ -245,7 +245,7 @@ class Engine:
 TOOL_OPEN = "<tool_call>"
 
 
-def _template_messages(messages):
+def _template_messages(messages, image):
     """OpenAI clients (opencode, the OpenAI SDKs) send a call's arguments as a JSON string, and may send content
     None or as a list of parts; Qwen4's template reads arguments only as a mapping and content as text."""
     out = []
@@ -257,8 +257,8 @@ def _template_messages(messages):
         c = m.get("content")
         if c is None:
             m["content"] = ""
-        elif isinstance(c, list) and all(isinstance(p, dict) and p.get("type") == "text" for p in c):
-            m["content"] = "".join(p.get("text", "") for p in c)
+        elif isinstance(c, list) and all(isinstance(p, dict) and p.get("type") in ("text", "image_url") for p in c):
+            m["content"] = "".join(p.get("text", "") if p["type"] == "text" else image(p) for p in c)
         if m.get("tool_calls"):
             calls = []
             for tc in m["tool_calls"]:
@@ -373,6 +373,7 @@ class Server:
             args.ctx = NANO_CTX
         self.api_thinking, self.api_effort = args.api_thinking, args.api_effort
         self._set_override_env(self.variant)
+        self.images = q4images.Images(os.path.join(os.path.dirname(os.path.abspath(args.sessions)), "images"))
         self.sched = q4sched.Scheduler()
         self.cache = q4sched.StateCache(args.kv_cache, int(args.kv_cache_gb * (1 << 30))) if args.kv_cache_gb > 0 else None
         self.engine = self._new_engine()
@@ -420,7 +421,7 @@ class Server:
             import q4nano
             e = q4nano.NanoEngine(a.nano, self.tok, ram_gb=a.nano_ram, gpu_experts=a.nano_gpu_experts,
                                   edit=a.nano_edit if self.variant == "nano_unc" else None,
-                                  states=(a.kv_cache.rstrip("/\\") + "_nano", int(a.kv_cache_gb * (1 << 30))))
+                                  states=(a.kv_cache.rstrip("/\\") + "_nano", int(a.kv_cache_gb * (1 << 30))), images=self.images)
             if self.supervised:
                 e.on_dead = lambda: threading.Thread(target=self._gpu_lost, args=(e,), daemon=True).start()
             return e
@@ -507,8 +508,11 @@ class Server:
             ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "variant", variant, ini)
             ctypes.windll.kernel32.WritePrivateProfileStringW("paddock", "ctx", str(self.qwen_ctx if is_nano(variant) else ctx), ini)
 
+    def image_part(self, part):
+        return self.images.from_part(part, self.engine)
+
     def render(self, req):
-        kw = {"messages": _template_messages(req["messages"]), "add_generation_prompt": True}
+        kw = {"messages": _template_messages(req["messages"], self.image_part), "add_generation_prompt": True}
         if req.get("tools"):
             kw["tools"] = req["tools"]
         eff = req.get("reasoning_effort")
@@ -785,6 +789,7 @@ def make_handler(srv):
                 return self._json(200, dict(srv.agent.info(), **{
                     "model": srv.model_name, "ctx": srv.args.ctx,
                     "ctx_choices": NANO_CHOICES if is_nano(srv.variant) else CTX_CHOICES, "mtp": srv.engine.mtp,
+                    "vision": bool(getattr(srv.engine, "image_tokens", None)),
                     "override": srv.args.override, "workspace": srv.agent.workspace,
                     "variant": srv.variant, "uncensored_available": bool(srv.args.uncensored),
                     "nano_available": bool(srv.args.nano),
@@ -829,6 +834,19 @@ def make_handler(srv):
                 self.end_headers()
                 self.wfile.write(item[1])
                 return
+            if p.startswith("/api/image/"):
+                h = p.rsplit("/", 1)[1]
+                if not srv.images.path(h):
+                    return self._json(404, {"error": {"message": "immagine non trovata"}})
+                b = srv.images.read(h)
+                self.send_response(200)
+                self.send_header("Content-Type", srv.images.mime(h))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+                return
             if p == "/api/envs":
                 return self._json(200, {"envs": srv.agent.envs()})
             if p == "/api/sessions":
@@ -872,6 +890,15 @@ def make_handler(srv):
         def do_POST(self):
             if not self._gate():
                 return
+            if self.path.split("?")[0] == "/api/image":            # the body is a picture to attach to a message
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > q4images.MAX_BYTES:
+                    self.close_connection = True
+                    return self._json(413, {"error": {"message": "immagine troppo grande (al massimo %d MB)" % (q4images.MAX_BYTES >> 20)}})
+                try:
+                    return self._json(200, {"id": srv.images.put(self.rfile.read(n))})
+                except ValueError as ex:
+                    return self._json(400, {"error": {"message": str(ex)}})
             if self.path.split("?")[0] == "/api/transcribe":       # the body is the recorded audio
                 n = int(self.headers.get("Content-Length", "0"))
                 audio = self.rfile.read(n)
@@ -995,7 +1022,7 @@ def make_handler(srv):
                 with open(dump, "a", encoding="utf-8") as f:
                     f.write(json.dumps(req, ensure_ascii=False) + "\n")
             try:
-                oreq = q4anthropic.to_openai(req)
+                oreq = q4anthropic.to_openai(req, srv.image_part)
                 prompt = srv.render(oreq)
                 oreq["_thinking"] = prompt.endswith("<think>")
                 ids = srv.tok.encode(prompt)

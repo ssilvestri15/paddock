@@ -17,8 +17,8 @@ def error(kind, message):
     return {"type": "error", "error": {"type": kind, "message": message}}
 
 
-def _text_of(content):
-    """The text of a content field: a string or a list of blocks (other blocks become a short placeholder)."""
+def _text_of(content, image=None):
+    """The text of a content field: a string or a list of blocks; image(block) gives the prompt text of a picture."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -35,11 +35,11 @@ def _text_of(content):
             if t == "document" and src.get("type") == "text":
                 out.append(src.get("data", ""))
             else:
-                out.append("[%s omitted: this model reads text only]" % t)
+                out.append(image(b) if image and t == "image" else "[%s omitted: this model reads text only]" % t)
     return "\n".join(x for x in out if x)
 
 
-def to_openai(req):
+def to_openai(req, image=None):
     """Anthropic request -> the OpenAI-style request q4server.render() and generate() take."""
     msgs = []
     system = _text_of(req.get("system"))
@@ -80,7 +80,7 @@ def to_openai(req):
                 msgs.append({"role": "tool", "tool_call_id": b.get("tool_use_id", ""), "content": out})
             else:
                 rest.append(b)
-        text = _text_of(rest)
+        text = _text_of(rest, image)
         if text or len(rest) == len(content or []):          # no tool results: always a user turn
             msgs.append({"role": "user", "content": text})
     out = {"messages": msgs, "max_tokens": req.get("max_tokens") or 4096, "stream": bool(req.get("stream"))}

@@ -20,8 +20,8 @@ q4sched's state cache, so coming back does not re-read it. Long histories are co
 automatically near the end of the context, and in the background while the engine is idle).
 Tools that change something or read private data wait for the user's approval unless auto-approve is on.
 """
-import codecs, fnmatch, html, json, os, re, subprocess, sys, tempfile, threading, time, urllib.request, uuid
-import q4jobs, q4mcp, q4par, q4sched, q4skills, q4wintools
+import codecs, fnmatch, glob, html, json, os, re, subprocess, sys, tempfile, threading, time, urllib.request, uuid
+import q4images, q4jobs, q4mcp, q4par, q4sched, q4skills, q4wintools
 
 _TL = threading.local()       # per thread: the id of the tool call running in it
 
@@ -838,7 +838,7 @@ def _clean_summary(text):
 def _request_text(turn):
     """The request in a user turn. The message a compaction left is not a request: it gives back the one it carries
     (else every further compaction would hand on the old summary as the request being worked on)."""
-    text = turn[5:].split("<|im_end|>")[0].strip()
+    text = q4images.marks(turn[5:].split("<|im_end|>")[0].strip())
     if not text.startswith(SUMMARY_MESSAGE[:40]):
         return text
     after = text.rpartition("</summary>")[2]
@@ -1364,7 +1364,10 @@ class Agent:
         self.roots.pop(sid, None)
         fp = self._file(sid)
         if os.path.exists(fp):
+            with open(fp, encoding="utf-8") as f:
+                text = f.read()
             os.remove(fp)
+            self.srv.images.forget(text, glob.glob(os.path.join(os.path.dirname(fp), "*.json")))
 
     # ---- prompt pieces (Qwen4 chat format, as the GGUF chat template renders it) ----
     def _enc(self, text):
@@ -1384,7 +1387,8 @@ class Agent:
         return self._head(c, system) + self._user_turn(user) + self._assistant_open(c)
 
     def _user_turn(self, text):
-        return self._enc("<|im_start|>user\n") + self._enc(_neutralize(text)) + self._enc("<|im_end|>\n")
+        text = self.srv.images.expand(_neutralize(text), self.srv.engine)          # the pictures attached to it
+        return self._enc("<|im_start|>user\n") + self._enc(text) + self._enc("<|im_end|>\n")
 
     def _turn_tokens(self, tokens):
         """The tokens of the assistant turn that tokens ends with (what it wrote so far), for the presence penalty."""
@@ -1611,8 +1615,9 @@ class Agent:
         else:                       # too full even for the request: summarize a text with its middle cut out
             room = max(2000, (ctx - head_n - len(req) - len(opener) - budget - think - 256) * 3)
             while True:
-                cut = text if len(text) <= room else \
-                    text[:room // 3] + "\n\n[... middle of the conversation cut ...]\n\n" + text[-(room - room // 3):]
+                plain = q4images.SPAN.sub("[image]", text)
+                cut = plain if len(plain) <= room else \
+                    plain[:room // 3] + "\n\n[... middle of the conversation cut ...]\n\n" + plain[-(room - room // 3):]
                 src = base[:head_n] + self._user_turn("Conversation so far:\n\n" + cut) + req + opener
                 if len(src) + budget + think + 64 <= ctx or room <= 2000:
                     break
@@ -2384,7 +2389,8 @@ class Agent:
         try:
             ev({"type": "notice", "text": auto} if auto else {"type": "user", "text": message})
             if not s.title and message is not None:
-                s.title = message.strip().splitlines()[0][:70] if message.strip() else "(senza titolo)"
+                words = q4images.MARK.sub("", message).strip()
+                s.title = words.splitlines()[0][:70] if words else "Immagine" if message.strip() else "(senza titolo)"
             c = self._root(s)
             self._sync_env(s, c)
             if message is not None:

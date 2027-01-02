@@ -30,7 +30,8 @@ NANO_MIN_P = float(os.environ.get("NANO_MIN_P", "0.05"))
 import nano_ref as R, nano_gen as G, nano_graph as NG      # noqa: E402
 import nano_one as NO                                       # noqa: E402
 
-import q4agent, q4sched                                     # noqa: E402
+import nano_vis                                             # noqa: E402
+import q4agent, q4images, q4sched                                     # noqa: E402
 
 BLOCK = re.compile(r"<\|im_start\|>(\w+)\n(.*?)(<\|im_end\|>\n?|$)", re.S)
 TOOLS = re.compile(r"\n*# Tools\n\nYou may call one or more functions.*?<tools>\n(.*?)</tools>\n\nIf you choose to call a "
@@ -68,7 +69,7 @@ class NanoEngine:
     on_dead = None              # called then, once
     always_thinks = True        # it reasons even in a turn opened with empty reasoning (its effort is in the head)
 
-    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None):
+    def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None, images=None):
         self.qtok = qtok
         # edit: the abliteration of NemoChonk-Nano-95B-A7B-Uncensored (abliteration_edit.safetensors), applied to the
         # residual writers at load (nano_fast._edit_map). It was made on the model as released, so no expert is
@@ -103,6 +104,12 @@ class NanoEngine:
             nb = sum(map(len, R.BLOCKED.values()))
             print("nano: %d esperti bloccati su %d layer (BLOCK_EXPERTS)" % (nb, len(R.BLOCKED)) if nb else
                   "nano: nessun esperto bloccato", flush=True)
+        self.images = images      # q4images.Images: the pictures the prompts name
+        self.img_sha = {}         # key in the ids of a picture's positions -> its digits
+        if images is not None:
+            with open(os.path.join(nano_dir, "params.json"), encoding="utf-8") as f:
+                self.eye = nano_vis.Vision(nano_dir, self.g.w, json.load(f)["vision_encoder"])
+            self.image_tokens = self._image_tokens       # its presence says that this engine sees
         self.ctx = self.g.max_pos
         self.hist = []            # Qwen ids, as q4server's Engine keeps them
         self.pending = []         # Qwen ids translated from Nano's output, not handed out yet
@@ -217,15 +224,15 @@ class NanoEngine:
                 end = self.S["[/MODEL_SETTINGS]"]
                 cut = new.index(end) + 1 if end in new else 0
                 if self.states.MIN_TOKENS <= cut < len(new) - 1:
-                    lg = self.g.feed(new[:cut])
+                    lg = self._feed(new[:cut])
                     self.states.save((new[:cut], self.g.snapshot(), lg), prefix=True)
                     new = new[cut:]
-            lg = self.g.feed(new) if len(new) > 1 else self.g.step(new)
+            lg = self._feed(new) if len(new) > 1 else self.g.step(new)
         elif best is not None and len(best[0]) == len(nano):
             lg = best[2]
         else:
             self.g.reset()
-            lg = self.g.feed(nano)
+            lg = self._feed(nano)
         self.nhist = list(nano)
         if not (best is not None and len(best[0]) == len(nano)):
             self.snaps = self.snaps[-(self.MAX_SNAPS - 1):] + [(list(nano), self.g.snapshot(), lg)]
@@ -236,6 +243,32 @@ class NanoEngine:
         self._out = Out(self, gen_open, tools)
         self._smp = smp
         return self._advance(lg), len(tokens) - self.restored
+
+    def _image_tokens(self, w, h):
+        c, r = nano_vis.grid(w, h)
+        return (c + 1) * r
+
+    def _feed(self, ids):
+        """The engine's feed, with the pictures among ids looked at first. The encoder needs up to ~1 GB of VRAM for a
+        few seconds: the experts kept there leave it until the prompt is read."""
+        g, keys = self.g, list(dict.fromkeys(nano_vis.key_of(t) for t in ids if nano_vis.is_img(t)))
+        if not keys:
+            return g.feed(ids)
+        per = getattr(g, "gx_per", 0) if getattr(g, "gx", None) else 0
+        if per:
+            g._gx_off()
+        try:
+            g.img_vec = {}
+            for k in keys:
+                t0 = time.time()
+                g.img_vec[k], c, r = self.eye.encode(nano_vis.open_image(self.images.read(self.img_sha[k])))
+                print("nano: immagine %s guardata in %.1f s, %d token" % (self.img_sha[k][:8], time.time() - t0, (c + 1) * r), flush=True)
+            torch.cuda.empty_cache()
+            return g.feed(ids)
+        finally:
+            g.img_vec = {}
+            if per and not g.gx:
+                g._gx_on(per)
 
     def _from_disk(self, nano):
         """When a saved state covers clearly more of this prompt than what is in memory, brings it back as the only
@@ -273,7 +306,8 @@ class NanoEngine:
         """The model may write a text with other tokens than the tokenizer would (the same bytes split elsewhere), and
         the engine would then read again everything after the first difference. Where the prompt has the same special
         tokens and bytes as what the engine already holds, its tokens are kept: returns the prompt with that start."""
-        h, sp, by = self.nhist if h is None else h, self.tk.nspecial, self.tk.bytes_of
+        h, by = self.nhist if h is None else h, self.tk.bytes_of
+        sp = lambda t: t < self.tk.nspecial or nano_vis.is_img(t)
         n = 0
         for a, b in zip(h, nano):
             if a != b:
@@ -283,17 +317,17 @@ class NanoEngine:
             return nano
         i, j, a, b = n, n, b"", b""              # a, b: bytes taken from h and from nano and not matched yet
         while i < len(h) or a:
-            if not a and not b and h[i] < sp:
+            if not a and not b and sp(h[i]):
                 if j >= len(nano) or nano[j] != h[i]:
                     return nano
                 i += 1; j += 1
                 continue
             if not a:
-                if h[i] < sp:
+                if sp(h[i]):
                     return nano
                 a = by[h[i]]; i += 1
             if not b:
-                if j >= len(nano) or nano[j] < sp:
+                if j >= len(nano) or sp(nano[j]):
                     return nano
                 b = by[nano[j]]; j += 1
             m = min(len(a), len(b))
@@ -378,6 +412,21 @@ class NanoEngine:
     def enc(self, s):
         return self.tk.encode(s, bos=False) if s else []
 
+    def _user(self, content):
+        """A user turn's text, with its pictures as rows of image positions."""
+        ids, at = [], 0
+        for m in q4images.SPAN.finditer(content) if self.images is not None else ():
+            ids += self.enc(content[at:m.start()])
+            at, h = m.end(), m.group(1)
+            if self.images.path(h):
+                k = nano_vis.key(h)
+                self.img_sha[k] = h
+                ids += nano_vis.token_ids(*nano_vis.grid(*self.images.size(h)), h, self.S)
+                at += content.startswith("\n", at)
+            else:
+                ids += self.enc("[image no longer available]")
+        return ids + self.enc(content[at:])
+
     def render(self, text):
         """Qwen4 chat text -> (Nano ids, effort, tools, open block kind)."""
         S = self.S
@@ -409,7 +458,7 @@ class NanoEngine:
                 else:
                     body += [S["[SYSTEM_PROMPT]"]] + self.enc(content.strip()) + [S["[/SYSTEM_PROMPT]"]]
             elif role == "user":
-                body += [S["[INST]"]] + self.enc(content) + [S["[/INST]"]]
+                body += [S["[INST]"]] + self._user(content) + [S["[/INST]"]]
             elif role == "tool":
                 c = content[:-1] if content.endswith("\n") else content
                 body += [S["[TOOL_RESULTS]"]] + self.enc(c) + [S["[/TOOL_RESULTS]"]]
