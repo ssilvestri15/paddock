@@ -67,7 +67,7 @@ class NanoEngine:
     MAX_SNAPS = 3
     dead = ""                   # why the GPU context is lost, once it is
     on_dead = None              # called then, once
-    always_thinks = True        # it reasons even in a turn opened with empty reasoning (its effort is in the head)
+    always_thinks = True        # with an effort set, it reasons even in a turn opened with empty reasoning
 
     def __init__(self, nano_dir, qtok, ram_gb=15.5, gpu_experts=0, verbose=True, edit=None, states=None, images=None):
         self.qtok = qtok
@@ -463,7 +463,7 @@ class NanoEngine:
                 c = content[:-1] if content.endswith("\n") else content
                 body += [S["[TOOL_RESULTS]"]] + self.enc(c) + [S["[/TOOL_RESULTS]"]]
             elif role == "assistant":
-                ids, gen_open = self._assistant(content, closed, tools)
+                ids, gen_open = self._assistant(content, closed, tools, effort)
                 body += ids
         head = [self.tk.bos]
         if sys_parts:
@@ -473,7 +473,7 @@ class NanoEngine:
         head += [S["[MODEL_SETTINGS]"]] + self.enc(json.dumps({"reasoning_effort": effort})) + [S["[/MODEL_SETTINGS]"]]
         return head + body, effort, tools, gen_open
 
-    def _assistant(self, content, closed, tools):
+    def _assistant(self, content, closed, tools, effort="high"):
         S = self.S
         ids, state = [], "content"
         c = content
@@ -485,6 +485,10 @@ class NanoEngine:
             r = c[:i].strip("\n")
             if r:
                 ids += [S["[THINK]"]] + self.enc(r) + [S["[/THINK]"]]
+            elif effort is None:
+                # the model reasons whatever its settings say (P([THINK]) ~1 with null, "none" or no settings): without
+                # reasoning its turns open with an empty one, the closed turns too, as the engine holds them
+                ids += [S["[THINK]"], S["[/THINK]"]]
             c = c[i + len("</think>"):].lstrip("\n")
         j = c.find("<tool_call>")
         text_part, calls_part = (c, "") if j < 0 else (c[:j], c[j:])
