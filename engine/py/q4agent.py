@@ -66,6 +66,15 @@ FILE_TOOLS = [
     {"name": "visit_page", "description": "Download a URL and return its text.",
      "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
 ]
+# only for an engine that sees (Nano)
+IMAGE_TOOLS = [
+    {"name": "view_image",
+     "description": "Look at an image file (PNG, JPEG, WebP, GIF, BMP): a screenshot, a drawing, a photo. Use it also to "
+                    "check how something you made looks. For a web page, save a screenshot first with shell: & \"${env:"
+                    "ProgramFiles(x86)}\\Microsoft\\Edge\\Application\\msedge.exe\" --headless --window-size=1280,800 "
+                    "--screenshot=<absolute path of the .png> <URL or file:///...> | Out-Null",
+     "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
+]
 AGENT_TOOLS = [
     {"name": "spawn_agent",
      "description": "Start a subagent with its own fresh context on one self-contained task and wait for its report. "
@@ -93,18 +102,19 @@ AGENT_TOOLS = [
                     "task that a skill covers, then follow the instructions.",
      "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
 ]
-SCHEMAS = {t["name"]: t for t in FILE_TOOLS + q4wintools.TOOLS + AGENT_TOOLS}
+SCHEMAS = {t["name"]: t for t in FILE_TOOLS + IMAGE_TOOLS + q4wintools.TOOLS + AGENT_TOOLS}
 NEEDS_APPROVAL = {"write", "edit", "shell", "visit_page"} | q4wintools.NEEDS_APPROVAL
-READONLY = {"list", "read", "more", "search", "job_output", "system_info", "processes", "windows_list", "registry_read",
+READONLY = {"list", "read", "more", "search", "view_image", "job_output", "system_info", "processes", "windows_list", "registry_read",
             "event_log", "now", "board", "skill"}
 TOOL_TYPES = {n: {k: v.get("type", "string") for k, v in t["parameters"]["properties"].items()} for n, t in SCHEMAS.items()}
 FILE_NAMES = [t["name"] for t in FILE_TOOLS]
 WIN_NAMES = [t["name"] for t in q4wintools.TOOLS]
 
 
-def toolset(kind, readonly=False, mcp=(), skills=False):
+def toolset(kind, readonly=False, mcp=(), skills=False, sees=False):
     """Tool names of an agent kind: agent (single, may spawn or start a team), lead (team), worker (team),
-    sub (subagent). mcp: names of the MCP tools (not given to the lead nor to read-only agents)."""
+    sub (subagent). mcp: names of the MCP tools (not given to the lead nor to read-only agents).
+    sees: the model reads images."""
     if kind == "agent":
         names = FILE_NAMES + WIN_NAMES + ["spawn_agent", "start_team", "goal_done"] + list(mcp)
     elif kind == "lead":
@@ -113,6 +123,8 @@ def toolset(kind, readonly=False, mcp=(), skills=False):
         names = FILE_NAMES + WIN_NAMES + ["board"] + list(mcp)
     else:
         names = FILE_NAMES + WIN_NAMES + list(mcp)
+    if sees:
+        names.insert(names.index("search") + 1, "view_image")
     if skills:
         names.append("skill")
     if readonly:
@@ -977,7 +989,8 @@ class Agent:
 
     def _conv(self, kind, effort, workspace, readonly=False, aid="", role="", tokens=None):
         skills = q4skills.find(workspace, self.skill_dirs) if kind != "chat" else {}
-        tools = toolset(kind, readonly, self._mcp_names()) if kind != "chat" else []   # skills: only with /name
+        sees = bool(getattr(self.srv.engine, "image_tokens", None))
+        tools = toolset(kind, readonly, self._mcp_names(), sees=sees) if kind != "chat" else []   # skills: only with /name
         c = Conv(kind, effort, workspace, tools, aid=aid, role=role, tokens=tokens)
         c.skills = skills
         return c
@@ -1405,8 +1418,12 @@ class Agent:
     def _close_assistant(self):
         return [self.srv.tok.im_end] + self._enc("\n")
 
-    def _tool_turn(self, text):
-        return self._enc("<|im_start|>tool\n") + self._enc(_neutralize(text)) + self._enc("\n<|im_end|>\n")
+    def _tool_turn(self, text, image=False):
+        """image: the result of view_image, whose mark becomes the picture (in any other result it stays text)."""
+        text = _neutralize(text)
+        if image:
+            text = self.srv.images.expand(text, self.srv.engine)
+        return self._enc("<|im_start|>tool\n") + self._enc(text) + self._enc("\n<|im_end|>\n")
 
     # ---- generation ----
     def _generate(self, c, emit, opts, temp=None, max_new=None, prio=q4sched.INTERACTIVE, quiet=False, cont=None,
@@ -1769,6 +1786,18 @@ class Agent:
             if not s.board:
                 return True, "the board is empty"
             return True, _clip("\n\n".join("[%d] %s: %s" % (i + 1, n["who"], n["text"]) for i, n in enumerate(s.board)))
+        if name == "view_image":
+            if not getattr(self.srv.engine, "image_tokens", None):
+                return False, "the model in use reads text only: it cannot look at images"
+            try:
+                p = Tools(c.workspace).path(args.get("path"))
+                if os.path.getsize(p) > q4images.MAX_BYTES:
+                    return False, "the image is larger than %d MB: make a smaller copy first" % (q4images.MAX_BYTES >> 20)
+                with open(p, "rb") as f:
+                    h = self.srv.images.put(f.read())
+            except (OSError, ValueError) as ex:
+                return False, "cannot open the image: %s" % ex
+            return True, "[[image:%s]]\n%s, %d x %d pixels" % ((h, p) + tuple(self.srv.images.size(h)))
         if name in ("job_output", "job_stop") or (name == "shell" and args.get("background")):
             return self._job_tool(s, c, name, args, emit)
         tools = Tools(c.workspace)
@@ -1957,8 +1986,8 @@ class Agent:
                 results[-1] = results[-1] + "\n\n" + t
                 emit({"type": "notice", "text": short})
         c.tokens = c.tokens + self._close_assistant()
-        for r in results:
-            c.tokens = c.tokens + self._tool_turn(r)
+        for call, r in zip(calls, results):
+            c.tokens = c.tokens + self._tool_turn(r, call[0] == "view_image")
         if note and results:
             c.tokens = c.tokens + self._enc("<|im_start|>system\n" + _neutralize(note) + "<|im_end|>\n")
         c.tokens = c.tokens + self._assistant_open(c)

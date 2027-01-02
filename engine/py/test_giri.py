@@ -59,10 +59,11 @@ def child(s, c, v, system, task, emit, opts, steps, readonly=False):
 
 q.q4skills.find = lambda *a, **k: {}
 A.skill_dirs, A._mcp_names, A._run_child = [], lambda: [], child
+A.srv = types.SimpleNamespace(engine=types.SimpleNamespace(image_tokens=len))       # a model that sees
 goal = {"text": "G", "status": "active"}
 ok, out = A._goal_done(types.SimpleNamespace(goal=goal, effort="high"), types.SimpleNamespace(aid="", workspace="."),
                        {"achieved": True, "evidence": "E"}, lambda e: None, {})
 assert not ok and "stops at the menu" in out and goal["checks_failed"] == 1
-assert "shell" in seen["tools"] and not {"write", "edit", "spawn_agent"} & set(seen["tools"])
+assert {"shell", "view_image"} <= set(seen["tools"]) and not {"write", "edit", "spawn_agent"} & set(seen["tools"])
 assert A._needs_ok(types.SimpleNamespace(approval="ask"), "shell") and "what it IS" in seen["task"]
 print("ok")

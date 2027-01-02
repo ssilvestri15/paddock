@@ -93,7 +93,8 @@ the full notes (in Italian, with every measurement and every dead end) are in
 
 - Pictures in the chat with Nano (attached, pasted or dropped) and in the `/v1`
   API: its vision encoder (`engine/nano/nano_vis.py`) is read from the SSD layer
-  by layer, 2-7 seconds per picture, and keeps no memory afterwards.
+  by layer, 2-7 seconds per picture, and keeps no memory afterwards. The agent
+  opens the pictures in its folders too (`view_image`), screenshots included.
 - A desktop app (Windows, a native window) with chats, an agent that can use
   tools on your computer, voice input, and a switch between Mistral 5 Nano (as
   released or uncensored) and Qwen4 with its uncensored overlay.

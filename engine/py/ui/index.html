@@ -188,6 +188,7 @@ details.think .rt { margin: 6px 0 4px 6px; padding-left: 13px; border-left: 1px 
 .tool.open .body { display: block; }
 .tool .lbl { font-size: 12px; color: var(--text3); margin: 9px 0 4px; }
 .tool .body pre { max-height: 340px; overflow: auto; background: #111113; border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
+.tool > .pics { padding: 0 12px 10px; } .tool > .pics img { max-height: 180px; }
 .tool pre.old { box-shadow: inset 2px 0 0 #b3261e; } .tool pre.new { box-shadow: inset 2px 0 0 #2f9e5f; }
 .approve { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: rgba(240, 165, 43, .06); }
 .approve span { flex: 1; color: var(--text2); }
@@ -695,6 +696,7 @@ const WIN_TOOLS = new Set(["system_info", "processes", "process_kill", "windows_
 function toolIcon(n) {
   if (n === "shell") return "term";
   if (n === "search") return "search";
+  if (n === "view_image") return "image";
   if (n === "visit_page") return "globe";
   if (n.startsWith("mcp__")) return "plug";
   if (WIN_TOOLS.has(n)) return "win";
@@ -826,6 +828,8 @@ function onEvent(d, replay) {
       const ap = c.querySelector(".approve"); if (ap) ap.remove();
       const s = c.querySelector(".state"); s.className = "state " + (d.ok ? "ok" : "err"); s.textContent = d.denied ? "negata" : d.ok ? "" : "errore";
       const body = c.querySelector(".body");
+      const pic = c.querySelector(".name").textContent === "view_image" ? splitMarks(d.output || "") : null;
+      if (pic && pic.ids.length) { const b = el("div"); fillMessage(b, d.output); body.before(b.querySelector(".pics")); d = { ...d, output: pic.text }; }
       const res = () => { body.appendChild(el("div", "lbl", "Risultato")); const p = el("pre"); p.appendChild(el("code", "", esc(d.output || ""))); body.appendChild(p); };
       if (c._fill) c._fill.push(res); else res();
       if (!replay) { c.classList.remove("open"); setLive(v, "Continuo…"); }

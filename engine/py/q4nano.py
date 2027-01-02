@@ -413,7 +413,7 @@ class NanoEngine:
         return self.tk.encode(s, bos=False) if s else []
 
     def _user(self, content):
-        """A user turn's text, with its pictures as rows of image positions."""
+        """The text of a user turn or a tool result, with its pictures as rows of image positions."""
         ids, at = [], 0
         for m in q4images.SPAN.finditer(content) if self.images is not None else ():
             ids += self.enc(content[at:m.start()])
@@ -461,7 +461,7 @@ class NanoEngine:
                 body += [S["[INST]"]] + self._user(content) + [S["[/INST]"]]
             elif role == "tool":
                 c = content[:-1] if content.endswith("\n") else content
-                body += [S["[TOOL_RESULTS]"]] + self.enc(c) + [S["[/TOOL_RESULTS]"]]
+                body += [S["[TOOL_RESULTS]"]] + self._user(c) + [S["[/TOOL_RESULTS]"]]
             elif role == "assistant":
                 ids, gen_open = self._assistant(content, closed, tools, effort)
                 body += ids

@@ -74,7 +74,7 @@ def to_openai(req, image=None):
         rest = []
         for b in content or []:
             if b.get("type") == "tool_result":
-                out = _text_of(b.get("content"))
+                out = _text_of(b.get("content"), image)
                 if b.get("is_error"):
                     out = "Error: " + out
                 msgs.append({"role": "tool", "tool_call_id": b.get("tool_use_id", ""), "content": out})

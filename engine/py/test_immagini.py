@@ -3,7 +3,7 @@ import base64, io, os, sys, tempfile, types
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path += [HERE, os.path.join(HERE, "..", "nano")]
 from PIL import Image
-import nano_vis as V, q4anthropic, q4images as Q, q4nano, q4tok
+import nano_vis as V, q4agent, q4anthropic, q4images as Q, q4nano, q4tok
 
 bad = 0
 
@@ -55,6 +55,23 @@ with tempfile.TemporaryDirectory() as d:
     e.nhist, e.enc = n1[:5] + [13, 1002], lambda s: [1000 if c == "a" else 1001 for c in s]
     ok("divisione dei token conservata", e._keep_split(n1[:5] + [13, 1000, 1001, 7]) == n1[:5] + [13, 1002, 7])
     ok("immagine diversa, token diversi", e._keep_split([n[-1]] + [1000]) == [n[-1], 1000])
+
+    # view_image: the picture enters only through its own result, never through a mark found in a file
+    ag = q4agent.Agent.__new__(q4agent.Agent)
+    ag.srv = types.SimpleNamespace(images=im, engine=eye, tok=tok)
+    c = q4agent.Conv("agent", "off", d, ["view_image"])
+    with open(os.path.join(d, "foto.png"), "wb") as f:
+        f.write(png(560, 420))
+    good, out = ag._exec(None, c, "view_image", {"path": "foto.png"}, None, {})
+    ok("view_image", good and Q.MARK.match(out).group(1) == a and "560 x 420" in out)
+    ok("solo dal suo risultato", len(Q.SPAN.findall(tok.decode(ag._tool_turn(out, True)))) == 1
+       and not Q.SPAN.findall(tok.decode(ag._tool_turn(out))))
+    ok("file mancante o non immagine", not ag._exec(None, c, "view_image", {"path": "no.png"}, None, {})[0]
+       and not ag._exec(None, c, "view_image", {"path": "."}, None, {})[0] and not ag._exec(None, c, "view_image", {}, None, {})[0])
+    ag.srv.engine = object()
+    ok("modello cieco", not ag._exec(None, c, "view_image", {"path": "foto.png"}, None, {})[0])
+    ok("offerto solo a chi vede", all("view_image" in q4agent.toolset(k, r, sees=True) and "view_image" not in q4agent.toolset(k, r)
+                                      for k in ("agent", "lead", "worker", "sub") for r in (False, True)))
 
     b64 = base64.b64encode(png(100, 80, "green")).decode()
     part = lambda p: im.from_part(p, eye)
