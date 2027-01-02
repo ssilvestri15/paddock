@@ -140,7 +140,7 @@ _G.nano_write.argtypes = [_vp, _vp, _vp, _vp, _i, _i, _vp]
 _G.nano_fill_streams.argtypes = [_vp, _vp, _i, _i, _vp]
 _G.nano_gemv_multi.argtypes = [_vp, _i, _vp, _i, _i, _i, _f, _vp, _f, _vp]
 _G.nano_gemv_e2.argtypes = [_vp, _i, _vp, _i, _i, _i, _f, _vp, _f, _vp]
-_G.nano_mq_decode.argtypes = [_vp] * 16
+_G.nano_mq_decode.argtypes = [_vp] * 17
 _G.nano_gdp_conv.argtypes = [_vp, _vp, _vp, _vp, _i, _vp]
 _G.nano_gdp_norm.argtypes = [_vp, _vp, _i, _i, _vp, _vp, _vp, _vp, _vp, _vp, _i, _i, _vp]
 _G.nano_gdp_out.argtypes = [_vp, _vp, _vp, _f, _vp, _i, _i, _vp]
@@ -451,7 +451,7 @@ class Fused(One):
         iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(-1).contiguous()
         iw = ((x @ self.g(a + "indexer.weights_proj.weight").T) * (self.ixD ** -0.5 * self.ixH ** -0.5)).reshape(-1).contiguous()
         _ck(_G.nano_mq_decode(q.data_ptr(), k.data_ptr(), v.data_ptr(), ik.data_ptr(), iq.data_ptr(), iw.data_ptr(),
-                              self.sK[L].data_ptr(), self.sV[L].data_ptr(), self.sI[L].data_ptr(), self.pos_t.data_ptr(),
+                              self.sK[L].data_ptr(), self.sV[L].data_ptr(), self.sI[L].data_ptr(), self.sC[L].data_ptr() if self.kv8 else None, self.pos_t.data_ptr(),
                               b["mq_score"].data_ptr(), b["mq_idx"].data_ptr(), b["mq_cnt"].data_ptr(), b["mq_part"].data_ptr(),
                               b["mq_o"].data_ptr(), self._st()), "mq_decode")
         return self.mm(b["mq_o"].view(1, -1), a + "wo.weight")

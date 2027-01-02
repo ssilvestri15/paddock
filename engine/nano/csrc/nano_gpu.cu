@@ -598,6 +598,8 @@ __global__ void __launch_bounds__(256) k_gemv_e2(const float *__restrict__ x, co
  * TOPK positions the DSA indexer keeps the TOPK best (score = sum over its 4 heads of w * relu(q . k)): a radix select
  * gives the TOPK-th score, ties at that score kept in position order; then attention of the 16 query heads over the
  * kept positions, split in chunks of 64 (flash-decoding) and combined.
+ * The same caches in FP8 (the _8 kernels), as the model was trained to have them: e4m3 values and a float32 scale, a
+ * power of two, per 128 values, C [max_pos][5] = two of K, two of V, one of I.
  * ================================================================================================================== */
 #define MQ_TOPK 2048
 #define MQ_CH 64
@@ -639,6 +641,62 @@ __global__ void k_mq_score(const __nv_bfloat16 *I, const float *iq, const float 
             sc += w[h] * fmaxf(d, 0.f);
         }
         if (lane == 0) score[t] = sc;
+    }
+}
+
+/* e4m3 <-> float32: the 7 low bits are the float's exponent and mantissa, off by 2^120 (subnormals included) */
+__device__ __forceinline__ float e4m3_f(unsigned b) { return __uint_as_float((b & 0x80u) << 24 | (b & 0x7fu) << 20) * 0x1p120f; }
+__device__ __forceinline__ unsigned f_e4m3(float x) {                    /* |x| <= 448, to the nearest, ties to even */
+    const unsigned u = __float_as_uint(fabsf(x) * 0x1p-120f);
+    return (u + 0x7ffffu + ((u >> 20) & 1u)) >> 20 | (x < 0.f ? 0x80u : 0u);
+}
+
+/* k, v, index key of the new position into the FP8 caches: block g of 128 threads takes the g-th group of 128 values */
+__global__ void k_mq_store8(const float *k, const float *v, const float *ik, uint8_t *K, uint8_t *V, uint8_t *I, float *C,
+                            const long long *pos) {
+    __shared__ float wm[4];
+    const long long p = *pos;
+    const int g = blockIdx.x, i = threadIdx.x;
+    const float x = g < 2 ? k[g * 128 + i] : g < 4 ? v[(g - 2) * 128 + i] : ik[i];
+    float m = fabsf(x);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((i & 31) == 0) wm[i >> 5] = m;
+    __syncthreads();
+    m = fmaxf(fmaxf(wm[0], wm[1]), fmaxf(wm[2], wm[3]));
+    const float sc = __uint_as_float((__float_as_uint(m / 448.f) + 0x7fffffu) & 0x7f800000u);      /* up to a power of 2 */
+    const uint8_t b = (uint8_t)(sc == 0.f ? 0u : f_e4m3(x / sc));
+    if (g < 2) K[p * 256 + g * 128 + i] = b;
+    else if (g < 4) V[p * 256 + (g - 2) * 128 + i] = b;
+    else I[p * 128 + i] = b;
+    if (i == 0) C[p * 5 + g] = sc;
+}
+
+/* k_mq_score on the FP8 index keys */
+__global__ void k_mq_score8(const uint8_t *I, const float *C, const float *iq, const float *iw, const long long *pos, float *score) {
+    const int n = (int)*pos + 1;
+    if (n <= MQ_TOPK) return;
+    const int lane = threadIdx.x & 31;
+    float q[4][4], w[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++) {
+        w[h] = iw[h];
+#pragma unroll
+        for (int j = 0; j < 4; j++) q[h][j] = iq[h * 128 + lane * 4 + j];
+    }
+    const int nw = gridDim.x * (blockDim.x >> 5);
+    for (int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); t < n; t += nw) {
+        const unsigned raw = *(const unsigned *)(I + (size_t)t * 128 + lane * 4);
+        const float a0 = e4m3_f(raw), a1 = e4m3_f(raw >> 8), a2 = e4m3_f(raw >> 16), a3 = e4m3_f(raw >> 24);
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float d = q[h][0] * a0 + q[h][1] * a1 + q[h][2] * a2 + q[h][3] * a3;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+            sc += w[h] * fmaxf(d, 0.f);
+        }
+        if (lane == 0) score[t] = sc * C[(size_t)t * 5 + 4];
     }
 }
 
@@ -713,8 +771,10 @@ __global__ void __launch_bounds__(1024) k_mq_select(const float *score, const lo
 
 /* partial attention of chunk b (positions idx[64 b .. 64 b + 63] that exist): q [16][256] float, scale 1/16;
  * out part[b] = {m[16], l[16], o[16][256]} */
-__global__ void __launch_bounds__(256) k_mq_attn(const float *q, const __nv_bfloat16 *K, const __nv_bfloat16 *V, const int *idx, const int *cnt,
+template <typename E>                                            /* E: __nv_bfloat16, or uint8_t = e4m3 with the scales C */
+__global__ void __launch_bounds__(256) k_mq_attn(const float *q, const E *K, const E *V, const float *C, const int *idx, const int *cnt,
                                                  float *part) {
+    constexpr bool q8 = sizeof(E) == 1;
     __shared__ float qs[16][256];
     __shared__ float s[16][MQ_CH];
     __shared__ float mh[16], lh[16];
@@ -727,11 +787,18 @@ __global__ void __launch_bounds__(256) k_mq_attn(const float *q, const __nv_bflo
     /* scores: warp wid takes positions wid, wid + 8, ...; lane holds dims lane*8 .. lane*8+7 */
     for (int j = wid; j < m; j += 8) {
         const int t = idx[i0 + j];
-        const uint4 raw = *(const uint4 *)(K + (size_t)t * 256 + lane * 8);
-        const __nv_bfloat162 *kb = (const __nv_bfloat162 *)&raw;
         float kv[8];
+        if constexpr (q8) {
+            const uint2 raw = *(const uint2 *)(K + (size_t)t * 256 + lane * 8);
+            const float c = C[(size_t)t * 5 + (lane >> 4)];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { const float2 f = __bfloat1622float2(kb[u]); kv[2 * u] = f.x; kv[2 * u + 1] = f.y; }
+            for (int u = 0; u < 4; u++) { kv[u] = e4m3_f(raw.x >> (8 * u)) * c; kv[4 + u] = e4m3_f(raw.y >> (8 * u)) * c; }
+        } else {
+            const uint4 raw = *(const uint4 *)(K + (size_t)t * 256 + lane * 8);
+            const __nv_bfloat162 *kb = (const __nv_bfloat162 *)&raw;
+#pragma unroll
+            for (int u = 0; u < 4; u++) { const float2 f = __bfloat1622float2(kb[u]); kv[2 * u] = f.x; kv[2 * u + 1] = f.y; }
+        }
 #pragma unroll
         for (int h = 0; h < 16; h++) {
             float d = 0.f;
@@ -761,7 +828,10 @@ __global__ void __launch_bounds__(256) k_mq_attn(const float *q, const __nv_bflo
 #pragma unroll
     for (int h = 0; h < 16; h++) acc[h] = 0.f;
     for (int j = 0; j < m; j++) {
-        const float vv = __bfloat162float(V[(size_t)idx[i0 + j] * 256 + tid]);
+        const size_t t = idx[i0 + j];
+        float vv;
+        if constexpr (q8) vv = e4m3_f(V[t * 256 + tid]) * C[t * 5 + 2 + (tid >> 7)];
+        else vv = __bfloat162float(V[t * 256 + tid]);
 #pragma unroll
         for (int h = 0; h < 16; h++) acc[h] += s[h][j] * vv;
     }
@@ -1071,16 +1141,23 @@ extern "C" __declspec(dllexport) int nano_gemv_e2(const float *x, int C, const v
     return cudaGetLastError() != cudaSuccess;
 }
 /* one decode step of an MQA layer: k, v, ik [256|256|128] stored at *pos, then o [16][256] from q [16][256].
+ * C: NULL for the bf16 caches, else the scales of the FP8 ones
  * work: score [max_pos] floats, idx [TOPK] ints, cnt 1 int, part [MQ_NB][32 + 4096] floats */
 extern "C" __declspec(dllexport) int nano_mq_decode(const float *q, const float *k, const float *v, const float *ik, const float *iq,
-                                                    const float *iw, void *K, void *V, void *I, const long long *pos,
+                                                    const float *iw, void *K, void *V, void *I, float *C, const long long *pos,
                                                     float *score, int *idx, int *cnt, float *part, float *o, void *s) {
     static int nsm = 0;
     if (!nsm) cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
-    k_mq_store<<<1, 256, 0, ST(s)>>>(k, v, ik, (__nv_bfloat16 *)K, (__nv_bfloat16 *)V, (__nv_bfloat16 *)I, pos);
-    k_mq_score<<<nsm * 4, 256, 0, ST(s)>>>((const __nv_bfloat16 *)I, iq, iw, pos, score);
+    if (C) {
+        k_mq_store8<<<5, 128, 0, ST(s)>>>(k, v, ik, (uint8_t *)K, (uint8_t *)V, (uint8_t *)I, C, pos);
+        k_mq_score8<<<nsm * 4, 256, 0, ST(s)>>>((const uint8_t *)I, C, iq, iw, pos, score);
+    } else {
+        k_mq_store<<<1, 256, 0, ST(s)>>>(k, v, ik, (__nv_bfloat16 *)K, (__nv_bfloat16 *)V, (__nv_bfloat16 *)I, pos);
+        k_mq_score<<<nsm * 4, 256, 0, ST(s)>>>((const __nv_bfloat16 *)I, iq, iw, pos, score);
+    }
     k_mq_select<<<1, 1024, 0, ST(s)>>>(score, pos, idx, cnt);
-    k_mq_attn<<<MQ_NB, 256, 0, ST(s)>>>(q, (const __nv_bfloat16 *)K, (const __nv_bfloat16 *)V, idx, cnt, part);
+    if (C) k_mq_attn<uint8_t><<<MQ_NB, 256, 0, ST(s)>>>(q, (const uint8_t *)K, (const uint8_t *)V, C, idx, cnt, part);
+    else k_mq_attn<__nv_bfloat16><<<MQ_NB, 256, 0, ST(s)>>>(q, (const __nv_bfloat16 *)K, (const __nv_bfloat16 *)V, C, idx, cnt, part);
     k_mq_combine<<<16, 256, 0, ST(s)>>>(part, cnt, o);
     return cudaGetLastError() != cudaSuccess;
 }

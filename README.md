@@ -44,7 +44,7 @@ Long prompts are read layer by layer: each MoE layer runs once over the whole
 prompt, its cold experts are read ahead in ~16 MB requests of neighbouring
 experts (the encrypted SSD serves those at about 4.8 GB/s, against 1.6-2.9 GB/s
 for single experts) and computed on the GPU in bf16 batches. The attention keeps
-bf16 caches for 131,072 positions (1.4 GB), and both the prompt reader and the
+FP8 caches for 131,072 positions (0.64 GB), and both the prompt reader and the
 decode use at most the 2,048 positions its indexer picks. The experts kept in
 VRAM make room for a long chat, and a compacting collector gives back the video
 memory that fragmentation would hold.

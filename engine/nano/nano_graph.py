@@ -172,17 +172,67 @@ class Graphed(NF.Fast):
 
     # ------------------------------------------------------------ static state <-> eager state
     def _kv_alloc(self):
-        """The attention caches, once: in bf16 (the release runs them in FP8), written by the prefill and the decode
-        alike, kept across graph captures."""
+        """The attention caches, once: written by the prefill and the decode alike, kept across graph captures. In FP8
+        as the model was trained to have them (dsa.fp8_kv_cache): e4m3 values, and in sC a scale per 128 of them (two
+        for K, two for V, one for the index keys). NANO_KV8=0: bf16, twice the memory."""
         if getattr(self, "sK", None) and next(iter(self.sK.values())).shape[0] == self.max_pos:
             return
-        self.sK, self.sV, self.sI = {}, {}, {}
+        self.kv8 = os.environ.get("NANO_KV8", "1") != "0"
+        dt = torch.uint8 if self.kv8 else torch.bfloat16
+        self.sK, self.sV, self.sI, self.sC = {}, {}, {}, {}
         hd = self.p["head_dim"]
         for i, kind, jj, fk in self.m.blocks:
             if kind != "M":
-                self.sK[i] = torch.zeros(self.max_pos, hd, dtype=torch.bfloat16, device=self.dev)
-                self.sV[i] = torch.zeros(self.max_pos, hd, dtype=torch.bfloat16, device=self.dev)
-                self.sI[i] = torch.zeros(self.max_pos, self.ixD, dtype=torch.bfloat16, device=self.dev)
+                self.sK[i] = torch.zeros(self.max_pos, hd, dtype=dt, device=self.dev)
+                self.sV[i] = torch.zeros(self.max_pos, hd, dtype=dt, device=self.dev)
+                self.sI[i] = torch.zeros(self.max_pos, self.ixD, dtype=dt, device=self.dev)
+                if self.kv8:
+                    self.sC[i] = torch.zeros(self.max_pos, 5, device=self.dev)
+
+    @staticmethod
+    def _q8(x):
+        """[T, n * 128] -> e4m3 bytes, scales [T, n]: the smallest power of two that keeps every value within 448."""
+        y = x.float().reshape(x.shape[0], -1, 128)
+        s = (((y.abs().amax(-1) / 448).view(torch.int32) + 0x7FFFFF) & 0x7F800000).view(torch.float32)
+        y = y / torch.where(s == 0, 1.0, s)[:, :, None]
+        return y.to(torch.float8_e4m3fn).view(torch.uint8).reshape(x.shape), s
+
+    @staticmethod
+    def _dq8(b, s):
+        """b [..., n * 128] bytes, s [..., n] scales -> float32."""
+        y = b.view(torch.float8_e4m3fn).float()
+        return (y.reshape(*s.shape, 128) * s[..., None]).reshape(y.shape)
+
+    def _kv_put(self, L, at, k, v, ik):
+        """Positions `at` (a slice or indices) of layer L's caches."""
+        if self.kv8:
+            (k, a), (v, b), (ik, c) = self._q8(k), self._q8(v), self._q8(ik)
+            self.sC[L][at] = torch.cat([a, b, c], 1)
+        self.sK[L][at] = k.to(self.sK[L].dtype); self.sV[L][at] = v.to(self.sV[L].dtype); self.sI[L][at] = ik.to(self.sI[L].dtype)
+
+    def _kv_get(self, L, at, what):
+        """Positions `at` (a slice or indices) of "K", "V" or "I", in float32."""
+        x = {"K": self.sK, "V": self.sV, "I": self.sI}[what][L][at]
+        if not self.kv8:
+            return x.float()
+        c = self.sC[L][at]
+        return self._dq8(x, {"K": c[..., :2], "V": c[..., 2:4], "I": c[..., 4:]}[what])
+
+    def _kv_copy(self, L, P0, P):
+        """What a snapshot keeps of positions P0 .. P - 1: (K, V, I), and the scales when they are in FP8."""
+        return tuple(d[L][P0:P].cpu() for d in (self.sK, self.sV, self.sI) + ((self.sC,) if self.kv8 else ()))
+
+    def _kv_paste(self, L, P0, P, t):
+        """The reverse, also from a snapshot saved with the other kind of cache."""
+        t = [x.to(self.dev) for x in t]
+        if (len(t) == 4) == self.kv8:
+            for d, x in zip((self.sK, self.sV, self.sI, self.sC), t):
+                d[L][P0:P] = x
+            return
+        if len(t) == 4:
+            c = t[3]
+            t = [self._dq8(t[0], c[:, :2]), self._dq8(t[1], c[:, 2:4]), self._dq8(t[2], c[:, 4:])]
+        self._kv_put(L, slice(P0, P), *t)
 
     def _alloc(self):
         m, dev = self.m, self.dev
@@ -249,18 +299,18 @@ class Graphed(NF.Fast):
 
     def snapshot(self):
         """A copy of the sequence state (GDP states, attention caches up to the position, position), to come back to
-        with restore(). The attention caches go to the CPU's RAM (~11.5 KB a position) in pieces that the snapshots
-        of one conversation share: only the positions after the last snapshot are copied."""
+        with restore(). The attention caches go to the CPU's RAM (~5 KB a position, twice that in bf16) in pieces that
+        the snapshots of one conversation share: only the positions after the last snapshot are copied."""
         if self.static_live:
             self._from_static()
         P = self.pos
         self._kv_alloc()
-        kvc = getattr(self, "_kvc", ())                     # pieces (end, {layer: (K, V, I)}) that match the caches
+        kvc = getattr(self, "_kvc", ())                     # pieces (end, {layer: _kv_copy}) that match the caches
         P0 = kvc[-1][0] if kvc else 0
         if P0 > P:
             kvc, P0 = (), 0
         if P > P0:
-            kvc = kvc + ((P, {i: (self.sK[i][P0:P].cpu(), self.sV[i][P0:P].cpu(), self.sI[i][P0:P].cpu()) for i in self.sK}),)
+            kvc = kvc + ((P, {i: self._kv_copy(i, P0, P) for i in self.sK}),)
         self._kvc = kvc
         return (P, {i: (S.cpu(), {n: t.cpu() for n, t in tl.items()}) for i, (S, tl) in self.gdp_state.items()}, kvc)
 
@@ -273,8 +323,8 @@ class Graphed(NF.Fast):
         for n, piece in enumerate(kv):
             end, d = piece
             if not (n < len(have) and have[n] is piece):    # else the caches still hold it
-                for i, (K, V, I) in d.items():
-                    self.sK[i][p0:end].copy_(K); self.sV[i][p0:end].copy_(V); self.sI[i][p0:end].copy_(I)
+                for i, t in d.items():
+                    self._kv_paste(i, p0, end, t)
                 have = ()
             p0 = end
         self._kvc = kv
@@ -294,15 +344,14 @@ class Graphed(NF.Fast):
         k = self.mm(x, a + "wk.weight")
         v = self.mm(x, a + "wv.weight")
         ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm")
-        self.sK[L][P0:P].copy_(k); self.sV[L][P0:P].copy_(v); self.sI[L][P0:P].copy_(ik)
+        self._kv_put(L, slice(P0, P), k, v, ik)
         sel = P > self.topk_kv
         if sel:
-            K, V = self.sK[L][:P], self.sV[L][:P]
             iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(T, self.ixH, self.ixD)
             iw = (x @ self.g(a + "indexer.weights_proj.weight").T) * (self.ixD ** -0.5 * self.ixH ** -0.5)
-            I = self.sI[L][:P].float()
+            I = self._kv_get(L, slice(0, P), "I")
         else:
-            K, V = self.sK[L][:P].float(), self.sV[L][:P].float()
+            K, V = self._kv_get(L, slice(0, P), "K"), self._kv_get(L, slice(0, P), "V")
         out = torch.empty(T, nh * hd, device=self.dev)
         QB = int(os.environ.get("NANO_QB", "64" if sel else "128"))
         ar = torch.arange(P, device=self.dev)
@@ -316,9 +365,9 @@ class Graphed(NF.Fast):
                 del score, allowed
                 # only the selected keys and values, once for all heads (they share them): the memory does not grow
                 # with the context, where expanding K and V to 16 heads took 1 GB at 32k positions and 4 GB at 128k
-                a_ = torch.bmm(q[s0:s1], K[top].float().transpose(1, 2)) * hd ** -0.5                 # [qb, nh, topk]
+                a_ = torch.bmm(q[s0:s1], self._kv_get(L, top, "K").transpose(1, 2)) * hd ** -0.5      # [qb, nh, topk]
                 a_ = torch.softmax(a_.masked_fill_((val == float("-inf"))[:, None], float("-inf")), -1)
-                out[s0:s1] = torch.bmm(a_, V[top].float()).reshape(s1 - s0, nh * hd)
+                out[s0:s1] = torch.bmm(a_, self._kv_get(L, top, "V")).reshape(s1 - s0, nh * hd)
                 continue
             o = F.scaled_dot_product_attention(q[s0:s1].transpose(0, 1)[None], K[None, None], V[None, None],
                                                attn_mask=allowed[None, None], scale=hd ** -0.5, enable_gqa=True)
@@ -364,9 +413,8 @@ class Graphed(NF.Fast):
         v = self.mm(x, a + "wv.weight")
         ik = self.layernorm(self.mm(x, a + "indexer.wk.weight"), a + "indexer.k_norm")
         idx = self.pos_t.view(1)
-        self.sK[L].index_copy_(0, idx, k.to(torch.bfloat16)); self.sV[L].index_copy_(0, idx, v.to(torch.bfloat16))
-        self.sI[L].index_copy_(0, idx, ik.to(torch.bfloat16))
-        Kc, Vc, Ic = self.sK[L].float(), self.sV[L].float(), self.sI[L].float()
+        self._kv_put(L, idx, k, v, ik)
+        Kc, Vc, Ic = (self._kv_get(L, slice(None), n) for n in "KVI")
         allowed = torch.arange(self.max_pos, device=self.dev)[None, :] <= self.pos_t                 # [1, P]
         if self.max_pos > self.topk_kv:
             iq = self.mm(self.layernorm(x, a + "indexer.q_input_norm"), a + "indexer.wq_b.weight").reshape(1, self.ixH, self.ixD)
